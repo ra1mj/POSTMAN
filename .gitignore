@@ -13,3 +13,4 @@ checkpoints/
 wandb/
 .DS_Store
 MUJOCO_LOG.TXT
+assets/scenes/industrial_cell/

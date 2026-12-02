@@ -129,6 +129,7 @@ class LunaModel:
         joints = [self.model.joint(name).id for name in JOINTS]
         self.qpos = self.model.jnt_qposadr[joints]
         self.qvel = self.model.jnt_dofadr[joints]
+        self.base_body = self.model.body("base_link").id
         self.hand_bodies = [self.model.body(name).id for name in HANDS]
         self.chain = np.array([[True] * 6 + [side == 0] * 7 + [side == 1] * 7 + [False] * 2
                                for side in range(2)])
@@ -152,6 +153,15 @@ class LunaModel:
         jac_rot = np.broadcast_to(axes[:, None], jac_pos.shape)
         jacobian = np.concatenate((jac_pos, jac_rot), axis=-1) * self.chain[None, :, :, None]
         return hands, rotations, jacobian.swapaxes(-1, -2).reshape(n, 12, len(JOINTS))
+
+    def center_of_mass(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return the chassis and upper body's total CoM and joint Jacobian in base_link."""
+        self.data.qpos[self.qpos] = q
+        mujoco.mj_kinematics(self.model, self.data)
+        mujoco.mj_comPos(self.model, self.data)
+        jacobian = np.empty((3, self.model.nv))
+        mujoco.mj_jacSubtreeCom(self.model, self.data, jacobian, self.base_body)
+        return self.data.subtree_com[self.base_body].copy(), jacobian[:, self.qvel]
 
 
 class CollisionCheck:

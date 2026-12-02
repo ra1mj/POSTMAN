@@ -23,6 +23,12 @@
       "asset": "third_party/scenes/furniture_sim/oven.xml + microwave.xml",
       "task": "kitchen loco-manipulation and bimanual access",
       "license": "Apache-2.0"
+    },
+    {
+      "name": "industrial_workcell_luna680",
+      "asset": "assets/scenes/industrial_cell/ + src/postman/tasks/industrial_cell/industrial_scene.py",
+      "task": "3-stage AGV corridor slalom, overhead gantry crouch clearance, bimanual KLT tote docking",
+      "license": "Apache-2.0"
     }
   ],
   "external_candidates": [

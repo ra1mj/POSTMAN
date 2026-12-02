@@ -131,3 +131,45 @@ ssh -N -L 127.0.0.1:8768:127.0.0.1:8768 gento-thor
 和实测关节保持。浏览器输入超过 240 ms 会失效，须释放再按住。FX 故障、反馈中断或命令拒绝
 会退出运动并尝试通过 SDK 停止已准备的分组。底盘失去速度刷新时由 Gateway 的 watchdog
 兜底。凸包检查覆盖短步自碰撞预测，使用无夹爪机身模型。
+
+---
+
+## `mjlab` + `mujoco_warp` 工业工位与 `FlashSAC` 广域训练（`Postman-Luna680-IndustrialCell`）
+
+面向真机部署与大规模 GPU 并行训练需求，项目将 Gento Luna V3 680 迁移至 IsaacLab 风格的 Manager-Based **`mjlab` + `mujoco_warp`** 框架，并构建了高纹理多光源工业装配工位（`src/postman/asset_zoo/robots/luna_680/`、`src/postman/tasks/industrial_cell/`）：
+
+- **高逼真工业厂房与双仓格物理交互**：程序化生成环氧地坪（含地面反射）、黑黄警示条纹、彩钢墙板、镀锌滚筒输送线及 KLT 料箱贴图（`textures.py`），布置可随机偏移的安全防撞柱、倾斜高空电缆桥架龙门、带动态 Andon 三色指示灯的 PLC 控制柜、悬臂不锈钢台面，以及带中隔板与左右独立口袋的 2 仓格 VDA-KLT 4115 料箱（`industrial_scene.py`）；双腕柔性垫片采用高摩擦参数（`friction=[0.60, 0.01, 0.002]`）要求精确插入口袋再推运旋正。
+- **非对称 25-DoF 全身残差控制**：100 维 Actor 观测与 114 维特权 Critic 观测（`mdp.py`），结合纯 PyTorch 批量运动学与质心雅可比 DLS 逆解（`kinematics_torch.py`、`wbc_action.py`）。
+- **Holiday Robotics `FlashSAC` 替换与大幅扩域**（`flash_sac.py`）：采用倒残差单元范数块、`BatchNorm1d`、HL-Gauss 分布式双 Q Critic、`RewardNormalizer`、`ZetaNoise` 与 BF16 GPU 经验池替代 `SuperMimic`，避开可微世界模型在非连续桌面接触上的梯度退化，并与同预算 `RSL-RL PPO` 公平对比。
+
+### 广域随机化范围与 256-Episode 对比结果
+
+- **广域场景分布（`eval_seed=20261201`）**：`init_x ∈ [-0.30, 0.20] m`、`init_y ∈ [-0.42, 0.42] m`、`init_yaw ∈ [-0.42, 0.42] rad`、`obs1_y, obs2_y ∈ [-0.38, 0.38] m`、`oh_z_bottom ∈ [1.44, 1.62] m`（Extreme-DR `[1.42, 1.48] m`）、`oh_yaw ∈ [-0.16, 0.16] rad`、`tote_x ∈ [3.42, 3.50] m`、`tote_y ∈ [-0.40, 0.40] m`、`tote_yaw ∈ [-0.40, 0.40] rad`、`goal_x ∈ [3.62, 3.76] m`、`goal_y ∈ [-0.46, 0.46] m`、`goal_yaw ∈ [-0.28, 0.28] rad`，叠加料箱摩擦（`0.70–1.40x`）与惯量域随机化。
+
+| 评估对象（256-Ep） | 成功率 | 对位达标 | 碰撞率 | 中位误差 | P90 误差 | 中位偏航角 | 龙门净空 (Min / P05 / Med) | 峰值横摇 | 平均功耗 | 平均回报 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nominal_wbc_guide` | 0.39% | 0.39% | 0.78% | 225.20 mm | 306.84 mm | 10.93° | +4.79 / +5.79 / +12.72 cm | 2.35° | 11.03 W | -6.10 |
+| `rsl_rl_ppo_wide` | 6.25% | 6.25% | 0.39% | 154.07 mm | 303.31 mm | 11.23° | +4.94 / +5.85 / +12.83 cm | 2.22° | 16.98 W | +2.47 |
+| **`flash_sac_wide`** | **99.61%** | **99.61%** | **0.39%** | **6.47 mm** | **11.25 mm** | **0.65°** | +0.89 / +2.28 / +6.32 cm | 2.67° | 12.63 W | **+49.44** |
+| **`flash_sac_extreme_dr`** | **99.61%** | **100.00%** | **0.39%** | **7.76 mm** | **12.92 mm** | **0.53°** | -1.04 / +0.80 / +3.57 cm | 2.60° | 13.20 W | **+48.71** |
+
+### 训练、复评与 EGL 渲染命令
+
+```bash
+# 1. GPU 并行训练 FlashSAC 与同预算 RSL-RL PPO，并生成 256-episode 对比基准与收敛曲线
+PYTHONPATH=/home/zyk/workspaces/ongoing_project/rl_wbc/POSTMAN/src \
+  /home/zyk/workspaces/ongoing_project/whole_body_manip/.venv-mjlab/bin/python \
+  /home/zyk/workspaces/ongoing_project/rl_wbc/POSTMAN/scripts/train_luna_industrial.py \
+  --algo both --num-envs 512 --flashsac-steps 6000 --eval-every 1000 --ppo-iters 192 --eval-episodes 256
+
+# 2. 基于已有最佳权重执行 256-episode 快速复评（仅刷新 evaluation.json）
+PYTHONPATH=/home/zyk/workspaces/ongoing_project/rl_wbc/POSTMAN/src \
+  /home/zyk/workspaces/ongoing_project/whole_body_manip/.venv-mjlab/bin/python \
+  /home/zyk/workspaces/ongoing_project/rl_wbc/POSTMAN/scripts/train_luna_industrial.py \
+  --eval-only --eval-episodes 256
+
+# 3. 离屏 EGL 多视角渲染 1280x720 30 fps 5 段工业展示视频与关键帧 GIF
+MUJOCO_GL=egl PYTHONPATH=/home/zyk/workspaces/ongoing_project/rl_wbc/POSTMAN/src \
+  /home/zyk/workspaces/ongoing_project/whole_body_manip/.venv-mjlab/bin/python \
+  /home/zyk/workspaces/ongoing_project/rl_wbc/POSTMAN/scripts/luna_industrial_video.py
+```
