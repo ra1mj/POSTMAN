@@ -65,6 +65,36 @@ class FlashSACConfig:
     sample_batch_size: int = 2048
 
     amp_dtype: str = "bfloat16"
+    use_compile: bool = True
+
+    # SuperMimic-style 1-step forward ego-contact dynamics predictor
+    ego_slice_indices: tuple[int, ...] | None = None
+    ego_dyn_hidden_dim: int = 256
+
+    # CAPS (ICRA 2021) + L2C2 (IROS 2022) policy smoothness regularization
+    caps_temporal_weight: float = 0.0
+    caps_spatial_weight: float = 0.0
+    caps_spatial_std: float = 0.025
+    caps_continuous_obs_dim: int = 118
+
+
+class EgoDynamicsHead(nn.Module):
+    """Differentiable 1-step forward predictor for Tri-Anchor state & tactile forces."""
+
+    def __init__(self, obs_dim: int, action_dim: int, out_dim: int, hidden_dim: int = 256):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(obs_dim + action_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, out_dim),
+        )
+
+    def forward(self, actor_obs: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
+        return self.net(torch.cat((actor_obs.float(), action.float()), dim=-1))
 
 
 def _safe_tanh_log_det_jacobian(x: torch.Tensor) -> torch.Tensor:
@@ -580,6 +610,43 @@ def _normalize_module_weights(module: nn.Module) -> None:
             sub.normalize_parameters()
 
 
+_NormLists = tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]
+
+
+def _collect_norm_tensors(module: nn.Module) -> _NormLists:
+    unit_linears: list[torch.Tensor] = []
+    bn_weights: list[torch.Tensor] = []
+    bn_biases: list[torch.Tensor] = []
+    rms_weights: list[torch.Tensor] = []
+    for sub in module.modules():
+        if isinstance(sub, UnitLinear):
+            unit_linears.append(sub.w.weight.data)
+        elif isinstance(sub, EnsembleUnitLinear):
+            unit_linears.append(sub.weight.data)
+        elif isinstance(sub, (UnitBatchNorm, EnsembleUnitBatchNorm)):
+            bn_weights.append(sub.weight.data)
+            bn_biases.append(sub.bias.data)
+        elif isinstance(sub, (UnitRMSNorm, EnsembleUnitRMSNorm)):
+            rms_weights.append(sub.weight.data)
+    return (unit_linears, bn_weights, bn_biases, rms_weights)
+
+
+@torch.no_grad()
+def _fast_normalize_tensors(lists: _NormLists) -> None:
+    unit_linears, bn_weights, bn_biases, rms_weights = lists
+    for w in unit_linears:
+        w.div_(w.norm(dim=-1, keepdim=True).clamp_(min=1e-8))
+    for scale, bias in zip(bn_weights, bn_biases, strict=True):
+        sqsum = torch.sum(scale * scale + bias * bias, dim=-1, keepdim=True)
+        factor = math.sqrt(scale.shape[-1]) * torch.rsqrt(sqsum + 1e-8)
+        scale.mul_(factor)
+        bias.mul_(factor)
+    for scale in rms_weights:
+        sqsum = torch.sum(scale * scale, dim=-1, keepdim=True)
+        factor = math.sqrt(scale.shape[-1]) * torch.rsqrt(sqsum + 1e-8)
+        scale.mul_(factor)
+
+
 def _compute_categorical_td_target(
     target_log_probs: torch.Tensor,
     reward: torch.Tensor,
@@ -589,17 +656,19 @@ def _compute_categorical_td_target(
     num_bins: int,
     min_v: float,
     max_v: float,
+    bin_values: torch.Tensor | None = None,
 ) -> torch.Tensor:
     bin_width = (max_v - min_v) / (num_bins - 1)
-    bin_values = torch.linspace(
-        min_v, max_v, num_bins, device=target_log_probs.device, dtype=torch.float32
-    ).view(1, -1)
+    if bin_values is None:
+        bin_values = torch.linspace(
+            min_v, max_v, num_bins, device=target_log_probs.device, dtype=torch.float32
+        ).view(1, -1)
     target_z = reward[:, None] + gamma_n[:, None] * (bin_values - next_actor_entropy[:, None]) * (
         1.0 - terminated[:, None]
     )
-    target_z = target_z.clamp(min_v, max_v)
-    b = (target_z - min_v) / bin_width
-    lo = torch.floor(b).long()
+    target_z = torch.nan_to_num(target_z, nan=0.0, posinf=max_v, neginf=min_v).clamp(min_v, max_v)
+    b = ((target_z - min_v) / bin_width).clamp(0.0, float(num_bins - 1))
+    lo = torch.floor(b).long().clamp(0, num_bins - 1)
     hi = torch.clamp(lo + 1, 0, num_bins - 1)
     frac = b - lo.float()
     probs_exp = target_log_probs.exp()
@@ -655,6 +724,14 @@ class FlashSACAgent:
         _normalize_module_weights(self.actor)
         _normalize_module_weights(self.critic)
         _normalize_module_weights(self.target_critic)
+        self._actor_norms = _collect_norm_tensors(self.actor)
+        self._critic_norms = _collect_norm_tensors(self.critic)
+        self._target_norms = _collect_norm_tensors(self.target_critic)
+        self._critic_params = list(self.critic.parameters())
+        self._target_params = list(self.target_critic.parameters())
+        self._bin_values = torch.linspace(
+            min_v, max_v, cfg.critic_num_bins, device=self.device, dtype=torch.float32
+        ).view(1, -1)
 
         use_fused = self.device.type == "cuda" and torch.cuda.is_available()
         self.actor_opt = torch.optim.Adam(self.actor.parameters(), lr=cfg.lr_peak, fused=use_fused)
@@ -662,8 +739,25 @@ class FlashSACAgent:
             self.critic.parameters(), lr=cfg.lr_peak, fused=use_fused
         )
         self.temp_opt = torch.optim.Adam([self.log_temp], lr=1.5e-3, fused=use_fused)
+        if cfg.ego_slice_indices:
+            idx_tuple = tuple(int(i) for i in cfg.ego_slice_indices)
+            self.cfg.ego_slice_indices = idx_tuple
+            self._ego_idx_t = torch.tensor(idx_tuple, device=self.device, dtype=torch.long)
+            self.ego_head: EgoDynamicsHead | None = EgoDynamicsHead(
+                cfg.actor_obs_dim,
+                cfg.action_dim,
+                len(idx_tuple),
+                hidden_dim=cfg.ego_dyn_hidden_dim,
+            ).to(self.device)
+            self.ego_opt: torch.optim.Optimizer | None = torch.optim.AdamW(
+                self.ego_head.parameters(), lr=3.0e-4, weight_decay=1.0e-4, fused=use_fused
+            )
+        else:
+            self._ego_idx_t = None
+            self.ego_head = None
+            self.ego_opt = None
 
-        def _lr_mult(step: int) -> float:
+        def _critic_lr_mult(step: int) -> float:
             if step < cfg.lr_warmup_steps and cfg.lr_warmup_steps > 0:
                 return (
                     cfg.lr_init + (cfg.lr_peak - cfg.lr_init) * (step / cfg.lr_warmup_steps)
@@ -672,10 +766,13 @@ class FlashSACAgent:
             cosine = 0.5 * (1.0 + math.cos(math.pi * prog))
             return (cfg.lr_end + (cfg.lr_peak - cfg.lr_end) * cosine) / cfg.lr_peak
 
+        def _actor_lr_mult(step: int) -> float:
+            return _critic_lr_mult(step * cfg.actor_update_period)
+
         self.schedulers = (
-            torch.optim.lr_scheduler.LambdaLR(self.actor_opt, _lr_mult),
-            torch.optim.lr_scheduler.LambdaLR(self.critic_opt, _lr_mult),
-            torch.optim.lr_scheduler.LambdaLR(self.temp_opt, _lr_mult),
+            torch.optim.lr_scheduler.LambdaLR(self.actor_opt, _actor_lr_mult),
+            torch.optim.lr_scheduler.LambdaLR(self.critic_opt, _critic_lr_mult),
+            torch.optim.lr_scheduler.LambdaLR(self.temp_opt, _actor_lr_mult),
         )
         self.reward_norm = RewardNormalizer(num_envs, cfg.gamma, cfg.normalized_g_max, self.device)
         self.buffer = GpuNStepReplayBuffer(cfg, self.device)
@@ -683,6 +780,20 @@ class FlashSACAgent:
             num_envs, cfg.action_dim, cfg.noise_zeta_mu, cfg.noise_zeta_max, self.device
         )
         self.update_step = 0
+        self._cuda_graph_infer = False
+        self._infer_graphs: dict[int, tuple[Any, torch.Tensor, torch.Tensor]] = {}
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+
+        if self.device.type == "cuda" and cfg.use_compile:
+            self._actor_fwd: Any = torch.compile(self.actor)
+            self._critic_fwd: Any = torch.compile(self.critic)
+            self._target_critic_fwd: Any = torch.compile(self.target_critic)
+        else:
+            self._actor_fwd = self.actor
+            self._critic_fwd = self.critic
+            self._target_critic_fwd = self.target_critic
 
         if self.device.type == "cuda" and cfg.amp_dtype in ("bfloat16", "float16"):
             self._use_amp = True
@@ -700,10 +811,54 @@ class FlashSACAgent:
         mean, std = self.actor.get_mean_and_std(actor_obs.to(self.device), training=False)
         return self.noise.sample(mean.float(), std.float(), done_mask.to(self.device))
 
+    def enable_cuda_graph_inference(self) -> None:
+        """Enable static CUDA Graph replay + BF16/TF32 acceleration for act_inference."""
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            self._cuda_graph_infer = True
+            self._infer_graphs.clear()
+
     @torch.no_grad()
     def act_inference(self, actor_obs: torch.Tensor) -> torch.Tensor:
-        mean, _ = self.actor.get_mean_and_std(actor_obs.to(self.device), training=False)
+        obs_d = actor_obs.to(self.device, non_blocking=True)
+        if self._cuda_graph_infer and self.device.type == "cuda":
+            bsz = int(obs_d.shape[0])
+            entry = self._infer_graphs.get(bsz)
+            if entry is None:
+                static_in = obs_d.contiguous().clone()
+                # Warmup on a side stream before CUDA Graph capture
+                s = torch.cuda.Stream(device=self.device)
+                s.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(s):
+                    for _ in range(3):
+                        with torch.amp.autocast(
+                            "cuda", dtype=self._amp_dtype, enabled=self._use_amp
+                        ):
+                            m_w, _ = self.actor.get_mean_and_std(static_in, training=False)
+                        _ = torch.tanh(m_w.float())
+                torch.cuda.current_stream(self.device).wait_stream(s)
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    with torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_amp):
+                        m_g, _ = self.actor.get_mean_and_std(static_in, training=False)
+                    static_out = torch.tanh(m_g.float())
+                entry = (g, static_in, static_out)
+                self._infer_graphs[bsz] = entry
+            g, static_in, static_out = entry
+            static_in.copy_(obs_d)
+            g.replay()
+            return static_out.clone()
+        with torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_amp):
+            mean, _ = self.actor.get_mean_and_std(obs_d, training=False)
         return torch.tanh(mean.float())
+
+    @torch.no_grad()
+    def predict_ego_dynamics(self, actor_obs: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
+        if self.ego_head is None:
+            raise RuntimeError("FlashSACAgent initialized without ego_slice_indices / ego_head")
+        self.ego_head.eval()
+        pred = self.ego_head(actor_obs.to(self.device), action.to(self.device))
+        self.ego_head.train()
+        return pred
 
     def store_transition(
         self,
@@ -744,7 +899,7 @@ class FlashSACAgent:
             loss.backward()
             opt.step()
 
-    def update(self) -> dict[str, float]:
+    def update(self, *, sync_metrics: bool = True) -> dict[str, float]:
         batch = self.buffer.sample()
         reward = (
             self.reward_norm.scale(batch["reward"])
@@ -761,12 +916,12 @@ class FlashSACAgent:
             ):
                 # Cross-batch BN statistics across current + next actor observations
                 a_all = torch.cat((batch["actor_obs"], batch["next_actor_obs"]), dim=0)
-                acts_all, lp_all = self.actor(a_all, training=True)
+                acts_all, lp_all = self._actor_fwd(a_all, training=True)
                 acts = acts_all.chunk(2, dim=0)[0]
                 log_prob = lp_all.chunk(2, dim=0)[0]
 
                 self.critic.requires_grad_(False)
-                qs, _ = self.critic(batch["critic_obs"], acts, training=False)
+                qs, _ = self._critic_fwd(batch["critic_obs"], acts, training=False)
                 q_min = torch.minimum(qs[0], qs[1])
                 self.critic.requires_grad_(True)
 
@@ -778,9 +933,39 @@ class FlashSACAgent:
                         actor_loss + cfg.actor_bc_alpha * q_min.abs().mean().detach() * bc_loss
                     )
 
+                # CAPS (temporal + spatial) & L2C2 local-Lipschitz policy smoothness regularization
+                # Uses deterministic tanh(mean) with stop-grad target so stochastic sampling noise
+                # never corrupts temporal smoothness or destabilizes UnitBatchNorm running stats.
+                caps_temp_val = None
+                caps_spat_val = None
+                if cfg.caps_temporal_weight > 0.0 or cfg.caps_spatial_weight > 0.0:
+                    mean_all, _ = self.actor.get_mean_and_std(a_all, training=False)
+                    mu_t, mu_next = torch.tanh(mean_all.float()).chunk(2, dim=0)
+                    if cfg.caps_temporal_weight > 0.0:
+                        alive = 1.0 - batch["terminated"].float()
+                        caps_temp_val = (
+                            (mu_t - mu_next.detach()).square().mean(dim=-1) * alive
+                        ).mean()
+                        actor_loss = actor_loss + cfg.caps_temporal_weight * caps_temp_val
+                    if cfg.caps_spatial_weight > 0.0:
+                        obs_pert = batch["actor_obs"].clone()
+                        c_dim = min(int(cfg.caps_continuous_obs_dim), obs_pert.shape[-1])
+                        if c_dim > 0:
+                            noise = torch.randn(
+                                (obs_pert.shape[0], c_dim),
+                                device=obs_pert.device,
+                                dtype=obs_pert.dtype,
+                            ) * float(cfg.caps_spatial_std)
+                            obs_pert[:, :c_dim] = obs_pert[:, :c_dim] + noise
+                        mean_p, _ = self.actor.get_mean_and_std(obs_pert, training=False)
+                        caps_spat_val = (
+                            torch.tanh(mean_p.float()) - mu_t.detach()
+                        ).square().mean()
+                        actor_loss = actor_loss + cfg.caps_spatial_weight * caps_spat_val
+
             self._step_opt(self.actor_opt, actor_loss)
             self.schedulers[0].step()
-            _normalize_module_weights(self.actor)
+            _fast_normalize_tensors(self._actor_norms)
 
             entropy = (-log_prob).mean().detach()
             temp_loss = torch.exp(self.log_temp) * (entropy - self.target_entropy)
@@ -789,20 +974,25 @@ class FlashSACAgent:
             self.temp_opt.step()
             self.schedulers[2].step()
 
-            info["actor_loss"] = float(actor_loss.detach().item())
-            info["entropy"] = float(entropy.item())
-            info["temp"] = float(torch.exp(self.log_temp).detach().item())
+            if sync_metrics:
+                info["actor_loss"] = float(actor_loss.detach().item())
+                info["entropy"] = float(entropy.item())
+                info["temp"] = float(torch.exp(self.log_temp).detach().item())
+                if caps_temp_val is not None:
+                    info["caps_temp_loss"] = float(caps_temp_val.detach().item())
+                if caps_spat_val is not None:
+                    info["caps_spat_loss"] = float(caps_spat_val.detach().item())
 
         # Distributional critic update with cross-batch [obs, next_obs] concatenation
         with torch.autocast(
             device_type=self.device.type, dtype=self._amp_dtype, enabled=self._use_amp
         ):
             with torch.no_grad():
-                next_acts, next_lp = self.actor(batch["next_actor_obs"], training=False)
+                next_acts, next_lp = self._actor_fwd(batch["next_actor_obs"], training=False)
                 next_ent = torch.exp(self.log_temp) * next_lp
                 obs_all = torch.cat((batch["critic_obs"], batch["next_critic_obs"]), dim=0)
                 act_all = torch.cat((batch["action"], next_acts), dim=0)
-                t_qs, t_lp = self.target_critic(obs_all, act_all, training=True)
+                t_qs, t_lp = self._target_critic_fwd(obs_all, act_all, training=True)
                 next_qs = t_qs.chunk(2, dim=1)[1]
                 next_q_lp = t_lp.chunk(2, dim=1)[1]
                 min_idx = next_qs.argmin(dim=0)
@@ -821,24 +1011,38 @@ class FlashSACAgent:
                     cfg.critic_num_bins,
                     -cfg.normalized_g_max,
                     cfg.normalized_g_max,
+                    self._bin_values,
                 )
 
-            _, pred_lp_all = self.critic(obs_all, act_all, training=True)
+            _, pred_lp_all = self._critic_fwd(obs_all, act_all, training=True)
             pred_lp = pred_lp_all.chunk(2, dim=1)[0]
             critic_loss = -(target_probs.unsqueeze(0) * pred_lp).sum(dim=-1).mean()
 
         self._step_opt(self.critic_opt, critic_loss)
         self.schedulers[1].step()
-        _normalize_module_weights(self.critic)
+        _fast_normalize_tensors(self._critic_norms)
 
         with torch.no_grad():
-            t_params = list(self.target_critic.parameters())
-            c_params = list(self.critic.parameters())
-            torch._foreach_lerp_(t_params, c_params, cfg.critic_target_tau)
-            _normalize_module_weights(self.target_critic)
+            torch._foreach_lerp_(self._target_params, self._critic_params, cfg.critic_target_tau)
+            _fast_normalize_tensors(self._target_norms)
+
+        if self.ego_head is not None and self.ego_opt is not None and self._ego_idx_t is not None:
+            pred_ego = self.ego_head(batch["actor_obs"].detach(), batch["action"].detach())
+            target_ego = (
+                batch["next_actor_obs"].index_select(-1, self._ego_idx_t).float().detach()
+            )
+            ego_dyn_loss = F.smooth_l1_loss(pred_ego, target_ego, beta=0.1)
+            self.ego_opt.zero_grad(set_to_none=True)
+            ego_dyn_loss.backward()
+            self.ego_opt.step()
+            if sync_metrics:
+                info["ego_dyn_loss"] = float(ego_dyn_loss.detach().item())
 
         self.update_step += 1
-        info["critic_loss"] = float(critic_loss.detach().item())
+        if self._infer_graphs:
+            self._infer_graphs.clear()
+        if sync_metrics:
+            info["critic_loss"] = float(critic_loss.detach().item())
         return info
 
     def save(self, path: Path) -> None:
@@ -850,6 +1054,7 @@ class FlashSACAgent:
                 "actor": self.actor.state_dict(),
                 "critic": self.critic.state_dict(),
                 "target_critic": self.target_critic.state_dict(),
+                "ego_head": self.ego_head.state_dict() if self.ego_head is not None else None,
                 "log_temp": self.log_temp.detach().cpu(),
                 "reward_norm": self.reward_norm.state_dict(),
                 "update_step": self.update_step,
@@ -859,16 +1064,30 @@ class FlashSACAgent:
 
     @classmethod
     def load(
-        cls, path: Path, *, num_envs: int = 1, device: str | torch.device = "cpu"
+        cls,
+        path: Path,
+        *,
+        num_envs: int = 1,
+        device: str | torch.device = "cpu",
+        optimize_gpu: bool = True,
     ) -> FlashSACAgent:
         ckpt = torch.load(Path(path), map_location=device, weights_only=False)
-        cfg = FlashSACConfig(**ckpt["config"])
+        valid_fields = {f.name for f in dataclasses.fields(FlashSACConfig)}
+        cfg_dict = {k: v for k, v in ckpt["config"].items() if k in valid_fields}
+        cfg = FlashSACConfig(**cfg_dict)
+        if cfg.ego_slice_indices is not None:
+            cfg.ego_slice_indices = tuple(int(i) for i in cfg.ego_slice_indices)
+        cfg.use_compile = False
         agent = cls(cfg, num_envs=num_envs, device=device)
         agent.actor.load_state_dict(ckpt["actor"])
         agent.critic.load_state_dict(ckpt["critic"])
         agent.target_critic.load_state_dict(ckpt["target_critic"])
+        if agent.ego_head is not None and ckpt.get("ego_head") is not None:
+            agent.ego_head.load_state_dict(ckpt["ego_head"])
         with torch.no_grad():
             agent.log_temp.copy_(ckpt["log_temp"].to(agent.device))
         agent.reward_norm.load_state_dict(ckpt["reward_norm"])
         agent.update_step = int(ckpt["update_step"])
+        if optimize_gpu and agent.device.type == "cuda":
+            agent.enable_cuda_graph_inference()
         return agent

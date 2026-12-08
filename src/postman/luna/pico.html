@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Luna 680 · __XR_NAME__ 遥操</title>
+  <style>
+    :root{color-scheme:dark;background:#101723;color:#edf5ff;font:16px system-ui,sans-serif}
+    body{max-width:720px;margin:3rem auto;padding:0 1.25rem}h1{font-size:1.8rem}
+    p,li{line-height:1.6}section{background:#172337;border:1px solid #30425b;border-radius:12px;padding:1rem}
+    button{font:inherit;padding:.65rem 1rem;border:1px solid #496582;border-radius:8px;background:#22445e;color:inherit}
+    button:disabled{opacity:.55}button+button{margin-left:.4rem}label{display:block;margin-top:.7rem}
+    #state{font-weight:650}#robot{color:#b6cde3}
+  </style>
+</head>
+<body>
+  <h1>Luna 680 · __XR_NAME__ 遥操</h1>
+  <section>
+    <button id="vr" disabled>进入 VR</button><button id="ar" hidden>进入透视模式</button>
+    <label><input type="checkbox" id="base"> 允许摇杆控制底盘</label>
+    <label><input type="checkbox" id="head"> 头部跟随头显</label>
+    <p id="state" role="status">检查 WebXR</p><p id="robot">等待 DDS 状态</p>
+  </section>
+  <ul>
+    <li>面向机器人并让摇杆归中，松开双握把后同时按住，捕获两只手的相对零点。</li>
+    <li>移动或旋转手柄控制对应末端。松开任一握把即停止。</li>
+    <li>允许底盘后，左摇杆平移，右摇杆左右转向。</li>
+  </ul>
+  <script>window.picoConfig = {token: __TOKEN__, sequence: __SEQUENCE__, deviceName: "__XR_NAME__"};</script>
+  <script defer src="/pico.js"></script>
+</body>
+</html>

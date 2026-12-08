@@ -8,12 +8,14 @@ import threading
 import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.resources import files
 
 import numpy as np
 
 from .control import HEAD_OFFSET, POSITION_OFFSET, ROTATION_OFFSET
 from .dds import vector
 from .model import BASE_RATE
+from .pico_input import PICO_TIMEOUT, PicoInput
 
 DEADMAN_SECONDS = 0.24
 COMMAND_SCALE = np.r_[np.tile(np.r_[POSITION_OFFSET, [ROTATION_OFFSET] * 3], 2),
@@ -28,12 +30,19 @@ class Jog:
 
 
 class Operator:
-    def __init__(self, port: int):
+    def __init__(self, port: int, *, pico: bool = False, quest: bool = False):
         self._lock = threading.Lock()
         self._jog = Jog(np.zeros(len(COMMAND_SCALE)), 0., 0)
         self._status = {"status": "Waiting for native DDS feedback"}
         self._token = secrets.token_urlsafe(24)
         self._sequence = 0
+        xr = pico or quest
+        headset = "Meta Quest" if quest else "PICO"
+        self._pico = PicoInput(headset) if xr else None
+        self._pico_status = f"等待 {headset} 双手柄"
+        self._page = files(__package__).joinpath("pico.html").read_text("utf-8") if xr else PAGE
+        self._page = self._page.replace("__XR_NAME__", headset)
+        self._script = files(__package__).joinpath("pico.js").read_bytes() if xr else b""
         self.server = ThreadingHTTPServer(("127.0.0.1", port), self._handler())
         self.server.daemon_threads = True
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -66,6 +75,27 @@ class Operator:
         with self._lock:
             return self._jog
 
+    def update_pico(self, body: dict, token: str) -> dict | None:
+        sequence = body["sequence"]
+        if type(sequence) is not int or sequence <= 0:
+            raise ValueError("invalid XR request sequence")
+        with self._lock:
+            if self._pico is None or not secrets.compare_digest(token, self._token):
+                return None
+            now = time.monotonic()
+            if sequence > self._sequence:
+                self._sequence = sequence
+                try:
+                    command = self._pico.update(body, now)
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    command = self._pico.reset("无效 XR 位姿 · 请松开双握把")
+                anchor = self._jog.reanchor + int(command.reanchor)
+                expires = now + PICO_TIMEOUT if command.enabled else 0.
+                self._jog = Jog(command.values, expires, anchor)
+                self._pico_status = command.status
+            return {"xr": self._pico_status, "active": self._jog.expires > now,
+                    "robot": dict(self._status)}
+
     def status(self, **fields) -> None:
         with self._lock:
             self._status = fields
@@ -89,6 +119,7 @@ class Operator:
                     self.send_header("Content-Length", str(len(content)))
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("X-Frame-Options", "DENY")
+                    self.send_header("Referrer-Policy", "no-referrer")
                     self.end_headers()
                     self.wfile.write(content)
                 except (BrokenPipeError, ConnectionResetError):
@@ -110,9 +141,13 @@ class Operator:
                         operator._jog = Jog(last.values, 0., last.reanchor)
                         operator._token = secrets.token_urlsafe(24)
                         token = operator._token
-                    page = PAGE.replace("__TOKEN__", json.dumps(token))
+                        if operator._pico is not None:
+                            operator._pico_status = operator._pico.reset().status
+                    page = operator._page.replace("__TOKEN__", json.dumps(token))
                     page = page.replace("__SEQUENCE__", str(sequence))
                     self.send(200, page.encode(), "text/html; charset=utf-8")
+                elif self.path == "/pico.js" and operator._pico is not None:
+                    self.send(200, operator._script, "text/javascript; charset=utf-8")
                 elif self.path == "/status":
                     with operator._lock:
                         content = json.dumps(operator._status, allow_nan=False).encode()
@@ -121,8 +156,13 @@ class Operator:
                     self.send_error(404)
 
             def do_POST(self):
-                if self.path != "/jog" or not self.local_host():
+                pico = operator._pico is not None
+                route = "/pico/pose" if pico else "/jog"
+                if self.path != route or not self.local_host():
                     self.send_error(404)
+                    return
+                if pico and self.headers.get("Origin") != f"http://{self.headers.get('Host')}":
+                    self.send_error(403)
                     return
                 self.connection.settimeout(0.5)
                 try:
@@ -130,11 +170,20 @@ class Operator:
                     if not 0 < length <= 2048:
                         raise ValueError("invalid input length")
                     body = json.loads(self.rfile.read(length))
-                    if not operator.update(body, self.headers.get("X-Postman-Session", "")):
+                    if not isinstance(body, dict):
+                        raise ValueError("expected a JSON object")
+                    token = self.headers.get("X-Postman-Session", "")
+                    submit = operator.update_pico if pico else operator.update
+                    result = submit(body, token)
+                    if not result:
                         self.send_error(403)
                         return
                 except (OSError, KeyError, TypeError, ValueError):
                     self.send_error(400)
+                    return
+                if pico:
+                    response = json.dumps(result, allow_nan=False).encode()
+                    self.send(200, response, "application/json")
                     return
                 self.send(204, b"", "text/plain")
 

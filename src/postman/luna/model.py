@@ -196,3 +196,35 @@ class CollisionCheck:
                 if depth > current.get(pair, 0.) + 0.0005:
                     bodies = " / ".join(sorted(pair))
                     raise ValueError(f"Luna self-collision prediction between {bodies}")
+
+    def project_safe_target(
+        self, measured: np.ndarray, target: np.ndarray, *, bisection_steps: int = 8
+    ) -> tuple[np.ndarray, bool]:
+        """Project ``target`` onto the farthest self-collision-free point from ``measured``.
+
+        Returns ``(safe_target, was_clamped)`` without raising, checking midpoints
+        at 1/3, 2/3, and 1.0 along the segment using exact URDF convex hulls.
+        """
+        measured = np.asarray(measured, dtype=np.float64)
+        target = np.asarray(target, dtype=np.float64)
+        current = self.penetrations(measured)
+
+        def _is_safe(q_end: np.ndarray) -> bool:
+            for frac in (1.0 / 3.0, 2.0 / 3.0, 1.0):
+                q = measured + frac * (q_end - measured)
+                for pair, depth in self.penetrations(q).items():
+                    if depth > current.get(pair, 0.0) + 0.0005:
+                        return False
+            return True
+
+        if _is_safe(target):
+            return target.copy(), False
+
+        lo, hi = 0.0, 1.0
+        for _ in range(bisection_steps):
+            mid = 0.5 * (lo + hi)
+            if _is_safe(measured + mid * (target - measured)):
+                lo = mid
+            else:
+                hi = mid
+        return measured + lo * (target - measured), True

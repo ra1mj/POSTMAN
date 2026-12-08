@@ -22,7 +22,11 @@ rl = ["torch>=2.14", "rsl-rl-lib==5.4.2"]
 data = ["h5py>=3.8", "pyyaml>=6.0"]
 dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10"]
 luna = ["mujoco>=3.8.1,<4"]
+luna-drag = ["mujoco>=3.8.1,<4", "viser>=1.1.1,<2"]
 luna-train = ["mujoco>=3.8.1,<4", "rsl-rl-lib>=5.0.1,<6", "tensorboard>=2.14"]
+luna-supermimic = ["mujoco>=3.8.1,<4", "mujoco-warp>=3.8.1,<4", "torch>=2.7"]
+luna-precision = ["mujoco>=3.8.1,<4", "mujoco-warp>=3.8.1,<4", "torch>=2.7"]
+luna-mbrl = ["mujoco>=3.8.1,<4", "mujoco-warp>=3.8.1,<4", "torch>=2.7"]
 all = [
   "mujoco~=3.11.0", "mujoco-menagerie==2026.9.0", "mjlab==1.6.0", "mjviser<0.0.17",
   "pin>=2.6", "osqp>=1.0",
@@ -37,7 +41,17 @@ postman-export = "postman.scripts.export:main"
 postman-validate = "postman.scripts.validate:main"
 postman-mujoco-smoke = "postman.scripts.mujoco_smoke:main"
 postman-luna-train = "postman.luna.train:main"
+postman-luna-precision-train = "postman.luna.precision_ppo:main"
+postman-luna-precision-workspace = "postman.luna.precision_workspace:main"
+postman-luna-precision-eval = "postman.luna.precision_eval:main"
+postman-luna-supermimic = "postman.luna.supermimic:main"
+postman-luna-supermimic-eval = "postman.luna.supermimic_eval:main"
+postman-luna-mbrl = "postman.luna.tdmpc:main"
+postman-luna-mbrl-eval = "postman.luna.mbrl_eval:main"
 postman-luna-teleop = "postman.luna.teleop:main"
+postman-luna-drag = "postman.luna.drag:main"
+postman-luna-pico-usb = "postman.luna.pico_usb:main"
+postman-luna-quest-usb = "postman.luna.pico_usb:quest_main"
 
 [project.entry-points."mjlab.tasks"]
 postman = "postman.tasks"
@@ -46,7 +60,7 @@ postman = "postman.tasks"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"postman.luna" = ["luna_680_policy.npz"]
+"postman.luna" = ["luna_680_policy.npz", "pico.html", "pico.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

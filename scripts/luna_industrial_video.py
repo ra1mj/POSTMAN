@@ -26,6 +26,7 @@ from mjlab.tasks.registry import load_rl_cfg
 from PIL import Image, ImageDraw, ImageFont
 
 import postman.tasks  # noqa: F401
+from postman.tasks.industrial_cell.ego_bridge import parse_ego_message
 from postman.tasks.industrial_cell.env_cfgs import luna680_industrial_cell_env_cfg
 from postman.tasks.industrial_cell.flash_sac import FlashSACAgent
 from postman.tasks.industrial_cell.mdp import _compute_snapshot, sample_industrial_scenarios
@@ -41,7 +42,7 @@ DEFAULT_OUT_DIR = Path(__file__).resolve().parents[1] / "outputs/luna_industrial
 
 @dataclass
 class IndustrialTrace:
-    """Recorded physics states and telemetry over one full industrial workcell episode."""
+    """Recorded physics states and tactile/ego telemetry over one industrial workcell episode."""
 
     label: str
     qpos: np.ndarray
@@ -61,6 +62,12 @@ class IndustrialTrace:
     mech_power_w: np.ndarray
     roll_deg: np.ndarray
     crouch: np.ndarray
+    f_l_n: np.ndarray
+    f_r_n: np.ndarray
+    tote_tilt_deg: np.ndarray
+    th_err_mm: np.ndarray
+    ee_err_mm: np.ndarray
+    mask_task: np.ndarray
     success: bool
     ever_collided: bool
     mean_return: float
@@ -69,10 +76,10 @@ class IndustrialTrace:
 def _load_fonts() -> tuple[Any, Any, Any, Any]:
     if DEFAULT_FONT.is_file():
         return (
-            ImageFont.truetype(str(DEFAULT_FONT), size=25, index=2),
-            ImageFont.truetype(str(DEFAULT_FONT), size=18, index=2),
-            ImageFont.truetype(str(DEFAULT_FONT), size=16, index=2),
-            ImageFont.truetype(str(DEFAULT_FONT), size=14, index=2),
+            ImageFont.truetype(str(DEFAULT_FONT), size=24, index=2),
+            ImageFont.truetype(str(DEFAULT_FONT), size=17, index=2),
+            ImageFont.truetype(str(DEFAULT_FONT), size=15, index=2),
+            ImageFont.truetype(str(DEFAULT_FONT), size=13, index=2),
         )
     dft = ImageFont.load_default()
     return (dft, dft, dft, dft)
@@ -102,8 +109,9 @@ def _rollout_traces(
     stress_mode: bool,
     device: str,
     label: str,
+    ego_schedule: list[tuple[int, dict[str, Any] | str]] | None = None,
 ) -> list[IndustrialTrace]:
-    """Simulate a batch of scenarios on mujoco_warp and record full frame traces."""
+    """Simulate a batch of scenarios on mujoco_warp and record full 6-DoF & tactile traces."""
     n = int(scenarios["init_base"].shape[0])
     cfg = luna680_industrial_cell_env_cfg(
         play=True,
@@ -114,6 +122,13 @@ def _rollout_traces(
     cfg.scene.num_envs = n
     env = ManagerBasedRlEnv(cfg=cfg, device=device)
     env._scenario_override = {k: v.to(device) for k, v in scenarios.items()}
+
+    parsed_sched: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    if ego_schedule:
+        for step_k, msg_k in ego_schedule:
+            parsed_sched[step_k] = parse_ego_message(msg_k, num_envs=n, device=device)[:2]
+        first_step = min(parsed_sched)
+        env._ego_override = parsed_sched[first_step]
 
     policy_fn: Callable[[Any], torch.Tensor]
     venv: RslRlVecEnvWrapper | None = None
@@ -133,7 +148,14 @@ def _rollout_traces(
         obs = venv.get_observations()
     else:
         obs, _ = env.reset()
-        policy_fn = lambda _o: torch.zeros((n, 10), device=device)  # noqa: E731
+        act_dim = int(env.action_manager.total_action_dim)
+        policy_fn = lambda _o: torch.zeros((n, act_dim), device=device)  # noqa: E731
+
+    tote_qadr = next(
+        int(env.sim.mj_model.jnt_qposadr[j])
+        for j in range(env.sim.mj_model.njnt)
+        if env.sim.mj_model.joint(j).name.endswith("tote_free")
+    )
 
     max_steps = int(round(cfg.episode_length_s / (cfg.decimation * cfg.sim.mujoco.timestep)))
     origins_np = env.scene.env_origins[:n].detach().cpu().numpy()[:, None, :]
@@ -155,10 +177,18 @@ def _rollout_traces(
     pwr_buf = np.empty((n, max_steps + 1), dtype=np.float32)
     roll_buf = np.empty((n, max_steps + 1), dtype=np.float32)
     crouch_buf = np.empty((n, max_steps + 1), dtype=np.float32)
+    fl_buf = np.empty((n, max_steps + 1), dtype=np.float32)
+    fr_buf = np.empty((n, max_steps + 1), dtype=np.float32)
+    tilt_buf = np.empty((n, max_steps + 1), dtype=np.float32)
+    therr_buf = np.empty((n, max_steps + 1), dtype=np.float32)
+    eeerr_buf = np.empty((n, max_steps + 1), dtype=np.float32)
+    mtask_buf = np.ones((n, max_steps + 1), dtype=bool)
 
     def _capture(t: int) -> None:
         s = _compute_snapshot(env)
-        qpos_buf[:, t] = env.sim.data.qpos[:n].detach().cpu().numpy()
+        q_snap = env.sim.data.qpos[:n].detach().cpu().numpy()
+        q_snap[:, tote_qadr : tote_qadr + 3] -= origins_np[:, 0, :]
+        qpos_buf[:, t] = q_snap
         mpos_buf[:, t] = env.sim.data.mocap_pos[:n].detach().cpu().numpy() - origins_np
         mquat_buf[:, t] = env.sim.data.mocap_quat[:n].detach().cpu().numpy()
         bpose_buf[:, t] = s["bpose"].detach().cpu().numpy()
@@ -175,11 +205,25 @@ def _rollout_traces(
         pwr_buf[:, t] = s["mech_power"].detach().cpu().numpy()
         roll_buf[:, t] = s["roll_deg"].detach().cpu().numpy()
         crouch_buf[:, t] = s["crouch"].detach().cpu().numpy()
+        fl_buf[:, t] = s["f_on_L_mag"].detach().cpu().numpy()
+        fr_buf[:, t] = s["f_on_R_mag"].detach().cpu().numpy()
+        tilt_buf[:, t] = np.rad2deg(s["tote_tilt_rad"].detach().cpu().numpy())
+        therr_buf[:, t] = (s["ego_th_pos_err"] * 1000.0).detach().cpu().numpy()
+        eeerr_buf[:, t] = (s["ego_ee_pos_err"].mean(dim=-1) * 1000.0).detach().cpu().numpy()
+        mtask_buf[:, t] = (s["ego_mask"][:, 4] > 0.5).detach().cpu().numpy()
 
     ret_sum = np.zeros(n, dtype=np.float32)
     _capture(0)
     with torch.inference_mode():
         for step_i in range(max_steps):
+            if step_i in parsed_sched:
+                c_step, m_step = parsed_sched[step_i]
+                env._industrial_state["ego_cmd"].copy_(c_step)
+                env._industrial_state["ego_mask"].copy_(m_step)
+                obs = env.observation_manager.compute() if venv is None else venv.get_observations()
+                if isinstance(obs, dict) and "actor" in obs:
+                    obs["actor"][:, 118:132] = c_step
+                    obs["actor"][:, 132:137] = m_step
             act = policy_fn(obs)
             if venv is not None:
                 obs, rew, _, _ = venv.step(act)
@@ -189,24 +233,32 @@ def _rollout_traces(
             if step_i < max_steps - 1:
                 _capture(step_i + 1)
             else:
-                # Copy final non-reset state from step max_steps-1 before time_out auto-reset
-                qpos_buf[:, max_steps] = qpos_buf[:, max_steps - 1]
-                mpos_buf[:, max_steps] = mpos_buf[:, max_steps - 1]
-                mquat_buf[:, max_steps] = mquat_buf[:, max_steps - 1]
-                bpose_buf[:, max_steps] = bpose_buf[:, max_steps - 1]
-                tpose_buf[:, max_steps] = tpose_buf[:, max_steps - 1]
-                gpose_buf[:, max_steps] = gpose_buf[:, max_steps - 1]
-                ohpose_buf[:, max_steps] = ohpose_buf[:, max_steps - 1]
-                htop_buf[:, max_steps] = htop_buf[:, max_steps - 1]
-                gclear_buf[:, max_steps] = gclear_buf[:, max_steps - 1]
-                pos_err_buf[:, max_steps] = pos_err_buf[:, max_steps - 1]
-                yaw_err_buf[:, max_steps] = yaw_err_buf[:, max_steps - 1]
-                seated_buf[:, max_steps] = seated_buf[:, max_steps - 1]
-                docked_buf[:, max_steps] = docked_buf[:, max_steps - 1]
-                coll_cum[:, max_steps] = coll_cum[:, max_steps - 1]
-                pwr_buf[:, max_steps] = pwr_buf[:, max_steps - 1]
-                roll_buf[:, max_steps] = roll_buf[:, max_steps - 1]
-                crouch_buf[:, max_steps] = crouch_buf[:, max_steps - 1]
+                for arr in (
+                    qpos_buf,
+                    mpos_buf,
+                    mquat_buf,
+                    bpose_buf,
+                    tpose_buf,
+                    gpose_buf,
+                    ohpose_buf,
+                    htop_buf,
+                    gclear_buf,
+                    pos_err_buf,
+                    yaw_err_buf,
+                    seated_buf,
+                    docked_buf,
+                    coll_cum,
+                    pwr_buf,
+                    roll_buf,
+                    crouch_buf,
+                    fl_buf,
+                    fr_buf,
+                    tilt_buf,
+                    therr_buf,
+                    eeerr_buf,
+                    mtask_buf,
+                ):
+                    arr[:, max_steps] = arr[:, max_steps - 1]
 
     env.close()
     traces: list[IndustrialTrace] = []
@@ -233,6 +285,12 @@ def _rollout_traces(
                 mech_power_w=pwr_buf[k],
                 roll_deg=roll_buf[k],
                 crouch=crouch_buf[k],
+                f_l_n=fl_buf[k],
+                f_r_n=fr_buf[k],
+                tote_tilt_deg=tilt_buf[k],
+                th_err_mm=therr_buf[k],
+                ee_err_mm=eeerr_buf[k],
+                mask_task=mtask_buf[k],
                 success=ok,
                 ever_collided=ever_c,
                 mean_return=float(ret_sum[k]),
@@ -268,6 +326,8 @@ def _sync_render_cam(
 def _stage_badge(tr: IndustrialTrace, t: int) -> tuple[str, tuple[int, int, int]]:
     if tr.collided_cum[t]:
         return ("COLLISION", (190, 42, 42))
+    if not tr.mask_task[t]:
+        return ("EGO TRI-ANCHOR", (8, 145, 178))
     if tr.docked[t]:
         return ("DOCKED ✓", (16, 152, 92))
     if tr.both_seated[t]:
@@ -317,22 +377,37 @@ def _annotate_footer(
         (x0 + 10, y0 + 10, x0 + 10 + bw, y1 - 10), radius=8, fill=(*badge_rgb, 235)
     )
     draw.text((x0 + 21, y0 + 16), badge_txt, font=f_metric, fill=(255, 255, 255))
-    bar = (
-        f"{tr.label}   |   "
-        f"Err {tr.tote_pos_err_mm[t]:5.1f} mm  "
-        f"Yaw {tr.tote_yaw_err_deg[t]:4.1f}°   "
-        f"Head {tr.head_top_z[t]:4.2f} m   "
-        f"Clear {(tr.gantry_clear_z[t] * 100):+5.1f} cm   "
-        f"Roll {tr.roll_deg[t]:3.1f}°   "
-        f"Power {tr.mech_power_w[t]:4.0f} W"
-    )
-    if x1 - x0 < 700:
-        bar = (
-            f"{tr.label}  |  Err {tr.tote_pos_err_mm[t]:4.0f}mm  "
-            f"Yaw {tr.tote_yaw_err_deg[t]:3.1f}°  Clr {tr.gantry_clear_z[t] * 100:+4.0f}cm"
-        )
+    if x1 - x0 > 900:
+        if tr.mask_task[t]:
+            bar = (
+                f"{tr.label}  |  Err {tr.tote_pos_err_mm[t]:5.1f}mm  "
+                f"Yaw {tr.tote_yaw_err_deg[t]:4.1f}°  "
+                f"F=({tr.f_l_n[t]:4.1f},{tr.f_r_n[t]:4.1f})N  "
+                f"Tilt {tr.tote_tilt_deg[t]:3.1f}°  "
+                f"Clr {tr.gantry_clear_z[t] * 100:+4.1f}cm  "
+                f"Pwr {tr.mech_power_w[t]:3.0f}W"
+            )
+        else:
+            bar = (
+                f"{tr.label}  |  ThoraxErr {tr.th_err_mm[t]:4.1f}mm  "
+                f"EELag {tr.ee_err_mm[t]:4.1f}mm  |  "
+                f"Haptic F=({tr.f_l_n[t]:4.1f},{tr.f_r_n[t]:4.1f})N  "
+                f"Clr {tr.gantry_clear_z[t] * 100:+4.1f}cm"
+            )
+    else:
+        if tr.mask_task[t]:
+            bar = (
+                f"{tr.label} | Err {tr.tote_pos_err_mm[t]:4.0f}mm "
+                f"F=({tr.f_l_n[t]:3.0f},{tr.f_r_n[t]:3.0f})N "
+                f"Clr {tr.gantry_clear_z[t] * 100:+4.0f}cm"
+            )
+        else:
+            bar = (
+                f"{tr.label} | Th {tr.th_err_mm[t]:3.0f}mm EE {tr.ee_err_mm[t]:3.0f}mm "
+                f"F=({tr.f_l_n[t]:3.0f},{tr.f_r_n[t]:3.0f})N"
+            )
     draw.text(
-        (x0 + 24 + bw, y0 + 16),
+        (x0 + 22 + bw, y0 + 16),
         bar,
         font=f_sub if x1 - x0 > 900 else f_metric,
         fill=(230, 240, 253),
@@ -426,7 +501,7 @@ def main() -> None:
     frames_dir = out_dir / "frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
 
-    # Sample wide-domain held-out candidate scenarios & pick crisp multi-stage showcase cases
+    # Candidate held-out wide scenarios
     cand = sample_industrial_scenarios(32, device=args.device, stress_mode=False, rng_seed=20261209)
     tr_sac = _rollout_traces(
         scenarios=cand,
@@ -434,15 +509,62 @@ def main() -> None:
         checkpoint=args.flashsac_ckpt,
         stress_mode=False,
         device=args.device,
-        label="FlashSAC (25-DoF)",
+        label="Tri-Anchor FlashSAC",
     )
-    tr_ppo = _rollout_traces(
-        scenarios=cand,
-        policy_kind="ppo",
-        checkpoint=args.ppo_ckpt,
+    has_ppo = args.ppo_ckpt.is_file()
+    if has_ppo:
+        tr_ppo = _rollout_traces(
+            scenarios=cand,
+            policy_kind="ppo",
+            checkpoint=args.ppo_ckpt,
+            stress_mode=False,
+            device=args.device,
+            label="RSL-RL PPO",
+        )
+    else:
+        tr_ppo = _rollout_traces(
+            scenarios=cand,
+            policy_kind="nominal",
+            checkpoint=None,
+            stress_mode=False,
+            device=args.device,
+            label="Nominal WBC Guide",
+        )
+
+    # Live multi-stage Human Ego Message rollout for BFM/HoloMotion/SuperMimic demo
+    ego_sc = sample_industrial_scenarios(
+        2, device=args.device, stress_mode=False, rng_seed=20261203
+    )
+    ego_sc["init_base"][0] = torch.tensor([2.86, -0.04, 0.0], device=args.device)
+    ego_sc["tote_init"][0] = torch.tensor([3.46, 0.0, 0.08], device=args.device)
+    ego_sc["goal_pose"][0] = torch.tensor([3.70, 0.06, 0.0], device=args.device)
+    ego_sc["init_base"][1] = torch.tensor([2.90, 0.05, 0.0], device=args.device)
+    ego_sc["tote_init"][1] = torch.tensor([3.45, 0.04, -0.10], device=args.device)
+    ego_sc["goal_pose"][1] = torch.tensor([3.68, -0.05, 0.08], device=args.device)
+    ego_schedule: list[tuple[int, dict[str, Any] | str]] = [
+        (
+            0,
+            {
+                "human_height_m": 1.75,
+                "pelvis_vel": [0.10, 0.0, 0.0],
+                "chest_pose": {"dz": -0.06, "pitch": 0.16, "yaw": 0.22},
+                "left_wrist_in_chest": {"pos": [0.46, 0.16, -0.18], "yaw": 0.16},
+                "right_wrist_in_chest": {"pos": [0.44, -0.16, -0.20], "yaw": -0.10},
+                "task_active": False,
+            },
+        ),
+        (100, {"preset": "crouch_traverse", "base": [0.0, 0.0, 0.0]}),
+        (200, {"preset": "thorax_lean_reach"}),
+        (290, {"preset": "bimanual_pocket_seat", "task_active": True}),
+    ]
+    tr_ego = _rollout_traces(
+        scenarios=ego_sc,
+        policy_kind="flashsac",
+        checkpoint=args.flashsac_ckpt,
         stress_mode=False,
         device=args.device,
-        label="RSL-RL PPO",
+        label="Human Ego Tri-Anchor",
+        ego_schedule=ego_schedule,
     )
 
     stress_cand = sample_industrial_scenarios(
@@ -457,7 +579,6 @@ def main() -> None:
         label="FlashSAC Extreme-DR",
     )
 
-    # Pick showcase indices cleanly from held-out batches
     ok_sac = [i for i, t in enumerate(tr_sac) if t.success]
     duel_idx = next(
         (i for i in ok_sac if not tr_ppo[i].success and abs(float(cand["tote_init"][i, 1])) > 0.16),
@@ -474,9 +595,8 @@ def main() -> None:
     )
     ok_stress = [i for i, t in enumerate(tr_stress) if t.success]
     stress_idx = ok_stress[0] if ok_stress else 0
-    grid_indices = (ok_sac + [0, 1, 2, 3])[:4]
+    grid_task_indices = (ok_sac + [0, 1])[:2]
 
-    # Build a single full-mesh CPU MuJoCo model/data strictly for multi-camera EGL rendering
     vis_cfg = luna680_industrial_cell_env_cfg(
         play=True, stress_mode=False, prior_only=False, visual_meshes=True
     )
@@ -508,8 +628,6 @@ def main() -> None:
     writer.send(None)
 
     max_t = int(tr_sac[0].qpos.shape[0] - 1)
-    # Subsample 20 Hz control frames by 2 -> 10 Hz physics played at 30 fps (~6.7s per segment)
-    # Use frame step 2 cleanly and hold last frame 0.5s per segment
     sample_ts = list(range(0, max_t + 1, 2))
 
     def _ws_snap_t(tr: IndustrialTrace) -> int:
@@ -527,7 +645,7 @@ def main() -> None:
         r_pip = mujoco.Renderer(mj_model, width=PIP_SIZE[0], height=PIP_SIZE[1])
 
         with r_full, r_half, r_quad, r_pip:
-            # Segment 1: Full mission + head_cam PiP + Andon light
+            # Segment 1: End-to-End 6-DoF Tactile Mission + Head Cam PiP + Andon light
             ep_h = tr_sac[hero_idx]
             seg1_frames: list[np.ndarray] = []
             snap1_t = min(max_t, _ws_snap_t(ep_h))
@@ -545,8 +663,8 @@ def main() -> None:
                 _annotate_header(
                     draw,
                     fonts,
-                    "01  Industrial Workcell End-to-End Mission (mjlab + FlashSAC)",
-                    "Bollard Chicane -> Waist Pantograph Crouch -> 2-Pocket VDA-KLT Docking",
+                    "01  Industrial Workcell 6-DoF Tactile Mission (mjlab + FlashSAC)",
+                    "Bollard Chicane -> Thorax Anchor Crouch -> 3-Pad Form-Closure Docking",
                     t,
                     max_t,
                 )
@@ -562,7 +680,7 @@ def main() -> None:
                 seg1_frames, frames_dir / "ind_seg01_full_mission.gif", frames_dir / "_tmp1.mp4"
             )
 
-            # Segment 2: Gantry crouch + Workstation bimanual split view
+            # Segment 2: Dual-View Thorax Crouch & 3-Pad Tactile Paddle Macro
             seg2_frames: list[np.ndarray] = []
             snap2_t = _gantry_snap_t(ep_h)
             best2 = min(sample_ts, key=lambda x: abs(x - snap2_t))
@@ -578,8 +696,8 @@ def main() -> None:
                 _annotate_header(
                     draw,
                     fonts,
-                    "02  Synchronized Dual-View: Overhead Gantry Crouch & KLT Reticle Macro",
-                    "Left: Skewed 1.45m Gantry Clearance   |   Right: Bimanual Pocket Form-Closure",
+                    "02  Synchronized Dual-View: Thorax Anchor & 3-Pad Tactile Docking",
+                    "Left: Thorax (torso_link) 1.45m Gantry Duck  |  Right: 6-DoF Tote Contact",
                     t,
                     max_t,
                 )
@@ -598,7 +716,7 @@ def main() -> None:
                 frames_dir / "_tmp2.mp4",
             )
 
-            # Segment 3: Matched-budget PPO vs FlashSAC duel
+            # Segment 3: Nominal Guide vs Tri-Anchor FlashSAC Same-Scenario 6-DoF Benchmark
             ep_pl, ep_sr = tr_ppo[duel_idx], tr_sac[duel_idx]
             seg3_frames: list[np.ndarray] = []
             snap3_t = _ws_snap_t(ep_sr)
@@ -612,11 +730,16 @@ def main() -> None:
                 )
                 img = Image.fromarray(np.concatenate((rgb_l, rgb_r), axis=1))
                 draw = ImageDraw.Draw(img, "RGBA")
+                seg3_title = (
+                    "03  Same-Scenario 6-DoF Benchmark: RSL-RL PPO vs Tri-Anchor FlashSAC"
+                    if has_ppo
+                    else "03  Same-Scenario 6-DoF Benchmark: Nominal Guide vs Tri-Anchor FlashSAC"
+                )
                 _annotate_header(
                     draw,
                     fonts,
-                    "03  Same-Scenario Benchmark: RSL-RL PPO vs FlashSAC (3.1M Env Steps)",
-                    f"Held-Out Scenario #{duel_idx}: Wide Off-Axis Tote & Rotated Reticle",
+                    seg3_title,
+                    f"Held-Out Scenario #{duel_idx}: 6-DoF Tote Gravity, Friction & Tactile Yield",
                     t,
                     max_t,
                 )
@@ -633,16 +756,22 @@ def main() -> None:
                 seg3_frames, frames_dir / "ind_seg03_algo_duel.gif", frames_dir / "_tmp3.mp4"
             )
 
-            # Segment 4: 2x2 parallel mjlab multi-bay grid
-            grid_eps = [tr_sac[i] for i in grid_indices]
+            # Segment 4: 2x2 Parallel Bays (Top: Autonomous | Bottom: Human Ego Stages)
+            grid_eps = [
+                tr_sac[grid_task_indices[0]],
+                tr_sac[grid_task_indices[1]],
+                tr_ego[0],
+                tr_ego[1],
+            ]
+            grid_cams = [cam_aisle, cam_aisle, cam_ws, cam_ws]
             seg4_frames: list[np.ndarray] = []
-            best4 = sample_ts[-15]
+            best4 = min(sample_ts, key=lambda x: abs(x - 240))
             for t in sample_ts:
                 quads = [
                     _sync_render_cam(
-                        r_quad, mj_model, mj_data, g_ep, t, cam_aisle, amber_mat, green_mat
+                        r_quad, mj_model, mj_data, g_ep, t, c_id, amber_mat, green_mat
                     )
-                    for g_ep in grid_eps
+                    for g_ep, c_id in zip(grid_eps, grid_cams, strict=True)
                 ]
                 top = np.concatenate((quads[0], quads[1]), axis=1)
                 bot = np.concatenate((quads[2], quads[3]), axis=1)
@@ -651,11 +780,49 @@ def main() -> None:
                 _annotate_header(
                     draw,
                     fonts,
-                    "04  Parallel mjlab Industrial Bays (mujoco_warp 512-Env GPU Rollout)",
-                    "4 Held-Out Wide Scenarios Executed Simultaneously by Asymmetric FlashSAC",
+                    "04  Parallel Factory & Live Human Ego Mapping (BFM / HoloMotion)",
+                    "Top: Autonomous 6-DoF Docking  |  Bottom: Live Tri-Anchor Ego Stages",
                     t,
                     max_t,
                 )
+                ego_lbl = (
+                    "human_ego (walk+twist)"
+                    if t < 100
+                    else "crouch_traverse"
+                    if t < 200
+                    else "thorax_lean_reach"
+                    if t < 290
+                    else "shared_bimanual_dock"
+                )
+                bay_tags = (
+                    (
+                        12,
+                        404,
+                        f"AUTO BAY A | Err {grid_eps[0].tote_pos_err_mm[t]:.0f}mm",
+                    ),
+                    (
+                        652,
+                        404,
+                        f"AUTO BAY B | Err {grid_eps[1].tote_pos_err_mm[t]:.0f}mm",
+                    ),
+                    (
+                        12,
+                        682,
+                        f"EGO C: {ego_lbl} | Th {grid_eps[2].th_err_mm[t]:.0f}mm "
+                        f"F=({grid_eps[2].f_l_n[t]:.0f},{grid_eps[2].f_r_n[t]:.0f})N",
+                    ),
+                    (
+                        652,
+                        682,
+                        f"EGO D: {ego_lbl} | Th {grid_eps[3].th_err_mm[t]:.0f}mm "
+                        f"F=({grid_eps[3].f_l_n[t]:.0f},{grid_eps[3].f_r_n[t]:.0f})N",
+                    ),
+                )
+                for qx, qy, msg_tag in bay_tags:
+                    draw.rounded_rectangle(
+                        (qx, qy, qx + 616, qy + 28), radius=6, fill=(11, 18, 30, 210)
+                    )
+                    draw.text((qx + 10, qy + 5), msg_tag, font=fonts[3], fill=(230, 244, 255))
                 fr = np.asarray(img)
                 writer.send(fr)
                 seg4_frames.append(fr)
@@ -684,7 +851,7 @@ def main() -> None:
                     draw,
                     fonts,
                     "05  Extreme Domain Randomization Stress Test (1.42–1.48 m Gantry + Heavy DR)",
-                    "Strict Skewed Low-Clearance Bridge + Tote Friction [0.55..1.65x] & Inertia DR",
+                    "Skewed Low Bridge + 6-DoF Tote Friction [0.55..1.65x] & Mass/Inertia DR",
                     t,
                     max_t,
                 )

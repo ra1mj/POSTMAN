@@ -18,6 +18,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from postman.luna.control import LunaPolicy, default_policy, rotation_xyz
 from postman.luna.dds import DdsBridge, Limits
+from postman.luna.mimic_policy import MotionPlayback, SuperMimicPolicy
 from postman.luna.model import (
     BASE_RATE,
     DT,
@@ -28,6 +29,7 @@ from postman.luna.model import (
     default_urdf,
 )
 from postman.luna.mujoco_viewer import LunaView
+from postman.luna.supermimic_motion import MOTION_NAMES, make_motions
 from postman.luna.teleop import Teleop, sdk_sim_model
 from postman.luna.web import Jog
 
@@ -41,6 +43,15 @@ CAPTIONS = (
     ("02  左臂大幅外展", "左手走弧线，右手定点，头部向左转", 9.0),
     ("03  底盘绕弧，双手定点", "底盘沿弧线移动，腰臂追踪地面定点", 12.0),
 )
+MIMIC_CAPTIONS = {
+    "bimanual_lift": "双臂抬举",
+    "left_reach": "左手前伸",
+    "left_wave": "左臂摆手",
+    "waist_bend": "腰部俯仰",
+    "base_arc": "底盘绕弧",
+    "reach_while_moving": "移动中前伸",
+    "lift_while_turning": "转向中双臂抬举",
+}
 
 
 class ScriptedInput:
@@ -116,11 +127,18 @@ def annotate(rgb, fonts, title, subtitle, changes, travel, yaw, error):
     return np.asarray(image)
 
 
-def record_segment(index, writer, renderer, scene, robot, policy, bridge, fonts):
-    title, caption, duration = CAPTIONS[index]
+def record_segment(index, writer, renderer, scene, robot, policy, bridge, fonts, motion=None):
+    if motion is None:
+        title, caption, duration = CAPTIONS[index]
+    else:
+        label = MIMIC_CAPTIONS.get(motion.name, motion.name)
+        title = f"{index + 1:02d}  {label}"
+        caption = "SuperMimic · 原生 DDS 动作追踪"
+        duration = len(motion.frames) * DT + 1.25
     limits = Limits(robot.bounds, JOINT_RATE, BASE_RATE)
     operator = ScriptedInput()
-    runtime = Teleop(bridge, robot, policy, limits, operator, "sim", tuple(GROUP_SLICES), 16.)
+    runtime = Teleop(bridge, robot, policy, limits, operator, "sim", tuple(GROUP_SLICES),
+                     18. if motion is not None else 16., motion)
     runtime.feedback = bridge.feedback(hardware=False, command=False, wait=4.)
     runtime.step()
     initial = runtime.feedback
@@ -130,19 +148,21 @@ def record_segment(index, writer, renderer, scene, robot, policy, bridge, fonts)
     scene.aim(camera)
     camera.lookat[:2] = origin[:2] + ([0.09, 0.17] if index == 2 else [0.10, 0.04])
     camera.distance = 3.14
-    camera.azimuth = (148., 206., 154.)[index]
+    camera.azimuth = (148., 206., 154.)[index % 3]
     camera.elevation = -17.
     left, right = [scene.model.body(name).id for name in HANDS]
     colors = ([0.26, 0.87, 1., 0.88], [1., 0.68, 0.30, 0.88])
     start = time.monotonic()
     peak_joint_change = np.zeros(4)
+    peak_cursor = 0
+    guard_steps = 0
     last_metrics = None
     try:
         for i in range(round(duration / DT)):
             time.sleep(max(0., start + i * DT - time.monotonic()))
             t = i * DT
             base = runtime.feedback.base_pose
-            values, _ = targets(index, t, base, origin, hands)
+            values = np.zeros(17) if motion else targets(index, t, base, origin, hands)[0]
             # Scripted workspace targets are used only in the isolated MuJoCo scene.
             if not np.isfinite(values).all():
                 raise ValueError(f"{title} has a non-finite target at {t:.2f} s")
@@ -151,7 +171,14 @@ def record_segment(index, writer, renderer, scene, robot, policy, bridge, fonts)
             runtime.step()
             frame = runtime.feedback
             scene.update(frame)
-            _, world_targets = targets(index, t, frame.base_pose, origin, hands)
+            if motion is None:
+                _, world_targets = targets(index, t, frame.base_pose, origin, hands)
+            else:
+                pose = motion.frames[motion.cursor:motion.cursor + 1, :22]
+                desired, _, _ = robot.kinematics(pose)
+                world_targets = to_world(desired[0], frame.base_pose)
+                peak_cursor = max(peak_cursor, motion.cursor)
+                guard_steps = max(guard_steps, motion.limited_frames)
             actual = scene.data.xpos[[left, right]]
             error = np.linalg.norm(world_targets - actual, axis=-1).mean()
             angles = np.rad2deg(np.abs(frame.q - initial.q))
@@ -174,6 +201,11 @@ def record_segment(index, writer, renderer, scene, robot, policy, bridge, fonts)
     else:
         if runtime.active:
             runtime.pause(runtime.read(wait=0.15))
+    if motion is not None and peak_cursor != len(motion.frames) - 1:
+        raise RuntimeError(f"{motion.name} playback ended at frame {peak_cursor}")
+    if motion is not None:
+        last_metrics["reference_amplitude"] = motion.joint_amplitude
+        last_metrics["collision_limited_frames"] = guard_steps
     print(title, last_metrics, flush=True)
 
 
@@ -182,11 +214,23 @@ def main():
     parser.add_argument("--sdk-build", type=Path, default=Path("build/gento"))
     parser.add_argument("--urdf", type=Path, default=default_urdf())
     parser.add_argument("--output", type=Path, default=Path("outputs/luna_680_whole_body.mp4"))
+    parser.add_argument("--mimic-policy", type=Path)
+    parser.add_argument("--motions", choices=MOTION_NAMES, nargs="+")
     parser.add_argument("--font", type=Path, default=Path(
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"))
     args = parser.parse_args()
     robot = LunaModel(args.urdf)
-    policy = LunaPolicy(default_policy(), robot)
+    if args.motions and not args.mimic_policy:
+        parser.error("--motions needs a SuperMimic actor via --mimic-policy")
+    if args.mimic_policy:
+        policy = SuperMimicPolicy(args.mimic_policy, robot)
+        library = make_motions(robot.bounds, 1, 10681)
+        names = args.motions or list(MIMIC_CAPTIONS)
+        segments = [MotionPlayback(library.frames[library.names.index(name)], name)
+                    for name in names]
+    else:
+        policy = LunaPolicy(default_policy(), robot)
+        segments = [None] * len(CAPTIONS)
     scene = LunaView(args.urdf)
     scene.model.vis.global_.offwidth, scene.model.vis.global_.offheight = SIZE
     fonts = [ImageFont.truetype(str(args.font), size=size, index=2) for size in (33, 22)]
@@ -211,7 +255,7 @@ def main():
             )
             writer.send(None)
             try:
-                for index in range(len(CAPTIONS)):
+                for index, motion in enumerate(segments):
                     with subprocess.Popen([
                         str(sdk / "gento_sdk_dds_sim_node"), "--model", "luna", "--scope",
                         "luna_sim", "--mjcf", str(mjcf),
@@ -220,7 +264,7 @@ def main():
                             with closing(DdsBridge(sdk / "gento_sdk_dds_ui_bridge", "luna_sim",
                                                   domain)) as bridge:
                                 record_segment(index, writer, renderer, scene, robot, policy,
-                                               bridge, fonts)
+                                               bridge, fonts, motion)
                         finally:
                             sim.terminate()
                             sim.wait(timeout=4)

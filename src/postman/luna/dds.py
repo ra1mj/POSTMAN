@@ -18,6 +18,10 @@ MOTION_AGE_NS = 200_000_000
 CONTROLLER_AGE_NS = 1_600_000_000  # The SDK publishes ControllerState at 1 Hz.
 
 
+class UnchangedMotionState(ValueError):
+    """The available motion frame is fresh and has already been consumed."""
+
+
 def vector(value, count: int, label: str) -> np.ndarray:
     result = np.asarray(value, dtype=float)
     if result.shape != (count,) or not np.isfinite(result).all():
@@ -150,7 +154,7 @@ class DdsBridge:
                 try:
                     feedback = Feedback.parse(self.snapshot, hardware=hardware, command=command)
                     if feedback.stamp <= after:
-                        raise ValueError("native MotionState is not advancing")
+                        raise UnchangedMotionState("native MotionState is not advancing")
                     return feedback
                 except ValueError:
                     remaining = end - time.monotonic()

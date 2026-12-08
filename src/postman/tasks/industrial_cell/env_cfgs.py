@@ -11,6 +11,7 @@ from mjlab.managers.event_manager import EventTermCfg
 from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.managers.termination_manager import TerminationTermCfg
 from mjlab.scene import SceneCfg
+from mjlab.sensor import ContactMatch, ContactSensorCfg
 from mjlab.sim import MujocoCfg, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
 from mjlab.viewer import ViewerConfig
@@ -34,6 +35,7 @@ from .mdp import (
     reward_gantry_duck_and_stand,
     reward_safety_and_stability,
     reward_tote_docking,
+    reward_tri_anchor_ego_tracking,
     terminated_by_collision,
 )
 from .wbc_action import LunaIndustrialWbcActionCfg
@@ -104,6 +106,7 @@ def luna680_industrial_cell_env_cfg(
         "gantry_duck": RewardTermCfg(func=reward_gantry_duck_and_stand, weight=1.0),
         "bimanual_engage": RewardTermCfg(func=reward_bimanual_engagement, weight=1.0),
         "tote_docking": RewardTermCfg(func=reward_tote_docking, weight=1.0),
+        "ego_tracking": RewardTermCfg(func=reward_tri_anchor_ego_tracking, weight=1.0),
         "safety_stability": RewardTermCfg(func=reward_safety_and_stability, weight=1.0),
     }
 
@@ -114,6 +117,41 @@ def luna680_industrial_cell_env_cfg(
             time_out=False,
         ),
     }
+
+    sensors = (
+        ContactSensorCfg(
+            name="left_ee_tote",
+            primary=ContactMatch(mode="subtree", pattern="flange_L", entity="robot"),
+            secondary=ContactMatch(mode="body", pattern="tote_body", entity="tote"),
+            fields=("found", "force", "torque"),
+            reduce="netforce",
+            num_slots=1,
+        ),
+        ContactSensorCfg(
+            name="right_ee_tote",
+            primary=ContactMatch(mode="subtree", pattern="flange_R", entity="robot"),
+            secondary=ContactMatch(mode="body", pattern="tote_body", entity="tote"),
+            fields=("found", "force", "torque"),
+            reduce="netforce",
+            num_slots=1,
+        ),
+        ContactSensorCfg(
+            name="ee_table",
+            primary=ContactMatch(mode="subtree", pattern=("flange_L", "flange_R"), entity="robot"),
+            secondary=ContactMatch(mode="geom", pattern="ws_tabletop_col", entity="workcell"),
+            fields=("found", "force"),
+            reduce="netforce",
+            num_slots=1,
+        ),
+        ContactSensorCfg(
+            name="tote_table",
+            primary=ContactMatch(mode="body", pattern="tote_body", entity="tote"),
+            secondary=ContactMatch(mode="geom", pattern="ws_tabletop_col", entity="workcell"),
+            fields=("found", "force"),
+            reduce="netforce",
+            num_slots=1,
+        ),
+    )
 
     return ManagerBasedRlEnvCfg(
         scene=SceneCfg(
@@ -127,6 +165,7 @@ def luna680_industrial_cell_env_cfg(
                 "tote": get_klt_tote_entity_cfg(),
                 "goal_pad": get_goal_pad_entity_cfg(),
             },
+            sensors=sensors,
             num_envs=1,
             env_spacing=11.0,
             spec_fn=apply_industrial_scene_spec,
@@ -137,8 +176,8 @@ def luna680_industrial_cell_env_cfg(
         rewards=rewards,
         terminations=terminations,
         sim=SimulationCfg(
-            nconmax=256,
-            njmax=2048,
+            nconmax=144,
+            njmax=512,
             mujoco=MujocoCfg(
                 timestep=0.01,
                 integrator="implicitfast",

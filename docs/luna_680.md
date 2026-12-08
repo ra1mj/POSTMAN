@@ -1,6 +1,7 @@
 # Gento Luna V3 680 强化学习遥操作
 
-控制链路为浏览器目标 → POSTMAN 残差 PPO/WBC → `gento_sdk_dds_ui_bridge` → Cyclone DDS → FX 和 RDK。
+控制链路为浏览器或参考轨迹目标 → POSTMAN PPO/WBC 或 SuperMimic → `gento_sdk_dds_ui_bridge`
+→ Cyclone DDS → FX 和 RDK。
 `luna_control` 使用 Thor 本机的 DDS domain `226`。Gateway 通过 FX 控制上身，通过原生 RDK DDS
 控制底盘。手部 XYZ 和 RPY 是相对锚点的 `base_link` 坐标。底盘指令是车体系
 `[vx, vy, wz]`，不依赖 RDK 提供有效的全局航向。
@@ -43,6 +44,121 @@ OPENBLAS_NUM_THREADS=1 postman-luna-train --evaluate-only --seed 1680 \
 后 41 帧双手平均位置误差从 WBC 的 30.2 mm 降至 PPO/WBC 的 16.5 mm，旋转误差从
 0.0694 rad 降至 0.0532 rad。训练的底盘响应是速度层近似，真机伺服和停止距离需要单独验收。
 第二组 128 个任务（seed 2680）的平均位置误差从 33.9 mm 降至 17.7 mm。
+
+## PPO 末端位置精度训练
+
+保留初版 PPO 的 89 维观测、25 维残差和 WBC 架构，用五步 MuJoCo Warp 子步模拟每次
+50 ms 控制周期。工作空间库用 Luna URDF 的 FK 生成目标位置和姿态，利用碰撞模型筛除有
+冲突的目标和中点，再按 35 mm 的双手位置组合格划分训练、选模与独立测试。训练混合双手、
+左手和右手任务，并逐渐提高 32 cm 以上目标的采样率。
+
+```bash
+pip install -e '.[luna-precision]'
+RUN=outputs/luna_endpoint_ppo
+postman-luna-precision-workspace --output "$RUN/workspace.npz"
+postman-luna-precision-train --workspace "$RUN/workspace.npz" --run "$RUN" \
+  --iterations 30000 --num-envs 2048 --rollout-steps 8
+postman-luna-precision-eval --workspace "$RUN/workspace.npz" --run "$RUN" --stride 500
+```
+
+使用 CUDA 版 PyTorch。目标奖励兼顾厘米级接近和毫米级稳定，记录单手末端误差分布、
+双手同时在 5 / 10 / 20 mm 内保持最后 20 帧的比例，以及近、中、远目标和新位置格。
+训练每轮包含 2,048 × 8 步和 4 次 PPO minibatch 更新，可按原训练参数加 `--resume`，
+恢复优化器和随机状态后，从当前课程阶段采样新 episode。
+`actor.npz` 是最后一轮权重，`best_actor.npz` 是验证集选出的部署权重。
+
+新权重携带 `endpoint_precision` WBC 配置。控制端保持原 DDS 接口，使用权重指定的 WBC
+关注末端位置，并在关节外推目标处预留至多 0.015 rad 的制动余量。接近外侧限位时降低该轴
+的求解权重，让其余关节继续跟踪末端。实测位姿按硬限位检查。选模和独立测试均应用部署制动配置。
+可用相同工作空间对 Gento SDK 的 MuJoCo 节点复测九组近、中、远双手及单手目标。
+
+本次训练完成 30,000 轮，共 491,520,000 个仿真步。26,052 对几何筛查目标中，
+22,980 对用于训练，其余两组各 1,536 对分别用于选模和测试。部署选中第 27,500 轮。
+
+| 独立测试 | 单手中位数 | 单手 P90 | 双手保持 ≤5 mm | 双手保持 ≤10 mm |
+| --- | ---: | ---: | ---: | ---: |
+| 初版 520 轮 PPO | 3.29 mm | 8.28 mm | 55.4% | 88.5% |
+| 选中第 27,500 轮 | 1.39 mm | 4.69 mm | 83.6% | 96.8% |
+| 最后第 30,000 轮 | 1.48 mm | 5.00 mm | 82.1% | 96.9% |
+
+在 32 cm 及以上的远目标上，选中权重将 P90 从 10.87 mm 降至 6.84 mm。独立测试中左、右手
+分别有 123 和 131 个训练集未见的位置格，对应目标的 10 mm 达标率为 96.0% 和 90.4%。
+原生 DDS 仿真单独运行九个代表点，初版权重完成六个。选中权重全部完成，九个点的双手
+在末段 20 帧保持 10 mm 内，其中八个保持 5 mm 内。最远双手用例的末段最大误差为 5.45 mm。
+
+```bash
+postman-luna-teleop sim --bridge "$GENTO_BIN/gento_sdk_dds_ui_bridge" \
+  --policy "$RUN/best_actor.npz"
+python scripts/check_luna_endpoint_dds.py --workspace "$RUN/workspace.npz" \
+  --policy "$RUN/best_actor.npz" --sdk-build "$GENTO_BIN" --output "$RUN/dds_eval.json"
+```
+
+## 浏览器末端拖动仿真
+
+```bash
+pip install -e '.[luna-drag]'
+OPENBLAS_NUM_THREADS=1 postman-luna-drag --sdk-build "$GENTO_BIN" --policy "$RUN/best_actor.npz"
+```
+
+打开 [本机拖动界面](http://127.0.0.1:8790/)。拖蓝球控制左手，拖橙球控制右手。
+直接拖动沿当前视图平面移动，按住 Shift 上下拖动可前伸或收回。松开鼠标后继续追踪，
+点「停止并对齐目标」可停下并把目标贴回实测末端。界面显示实际位置与目标的距离。
+点「回零位」可恢复本地 MuJoCo 的启动姿态和底盘原点。页面保持打开，回零完成后可继续拖动。
+面板同时显示实测高度与目标高度，目标最高可拖至 1.70 m。实际可达高度取决于前伸、侧伸和关节姿态。
+拖动目标最高速度为 0.75 m/s，仿真手臂关节速度上限为 1.60 rad/s。
+WBC 优先用手臂追踪位置，末端追踪误差较大时逐步增强腰部辅助，腰部指令限速为 0.125 rad/s。
+整机重心相对初始姿态的水平偏移超过 10 mm 后，求解器逐步增加回中代价，面板显示实测偏移。
+PPO 残差用于手臂，腰部由限速、平滑后的 WBC 指令辅助。DDS 只使用本机回环。
+
+## SuperMimic 多动作训练
+
+Luna 适配复用交付 URDF 的 22 轴刚体模型，并用平面速度伺服模拟 RDK。每轮从 2,048 个
+MuJoCo Warp 环境各采集 4 步，拟合共享可微动力学的 8 步回放窗口。Actor 从真实回放状态
+出发，沿冻结的世界模型做 12 步想象轨迹反传，Critic 用 λ-return 训练并提供末端回报。
+关节目标使用参考轨迹加有界残差的参数化方式。训练流程依据 [SuperMimic 论文](https://arxiv.org/abs/2610.28480)，
+采样、奖励和模型宽度按 Luna 位置伺服任务配置。
+
+内置 24 个动作类别，每类默认生成 256 条振幅、相位和初始姿态不同的 20 Hz 轨迹。
+类别覆盖双臂抬举、外展、前伸、双臂异步、头部点头与转向、腰部俯仰与扭转、底盘平移、
+绕弧、S 形和移动中操作。评测用独立随机种子生成的 768 条轨迹。可多次传入 `--motion-file`
+加入额外重定向动作。每个 NPZ 包含 `frames[N,160,25]`、`joints` 和 `dt`，每帧依次为
+22 个模型关节角（rad）和 3 个车体系底盘速度（m/s、m/s、rad/s）。加载时检查关节顺序、
+角度限位、速度和采样周期。
+
+```bash
+pip install -e '.[luna-supermimic]'
+postman-luna-supermimic --iterations 30000 --num-envs 2048 --run outputs/luna_supermimic
+postman-luna-supermimic --iterations 30000 --num-envs 2048 --run outputs/luna_supermimic --resume
+postman-luna-supermimic-eval --run outputs/luna_supermimic
+```
+
+使用支持 CUDA 的 PyTorch。`status.json` 记录实际更新轮数和仿真步数，`latest.pt` 可恢复网络、
+优化器、回放和随机数状态。`actor.npz` 是仅包含推理权重的导出，最后一轮生成 `evaluation.json`。
+可传 `--cuda-graphs` 复用固定尺寸的学习器更新。它不改变仿真环境或训练采样数。
+选模入口对每 1,000 轮的权重计算关节、底盘平移及底盘转向的归一化误差，权重比例为 7:2:1。
+`checkpoint_selection.json` 保留各候选比较和另一组独立测试，`best_actor.npz` 是选出的部署权重。
+`actor.npz` 始终保留达到指定轮数时的权重。
+
+在 Luna 680 的 30,000 轮运行中，正式训练采集 245,760,000 个仿真步，世界模型预热采集
+786,432 步。按验证集选中的第 3,000 轮，在另一组 768 条动作上的关节 RMSE 为 0.353°，
+参考跟踪基线为 0.372°，第 30,000 轮为 0.491°。部署版通过 24 类各一条代表轨迹的原生 DDS
+仿真回放。其中双手前伸、左手前伸和右手前伸经过模型几何检查后的关节振幅为原参考的
+80%、65% 和 80%。
+
+在前述本地 DDS 仿真已经启动时，可单独选择新的 actor。省略 `--motion` 时，浏览器 XYZ/RPY
+目标经 WBC 转成短程关节参考，由 SuperMimic 跟踪。指定 `--motion` 时，按住运行跟踪该动作。
+两种用法都沿用 DDS 回执、限位、自碰撞检查和松手停止逻辑。内置动作回放先用交付模型检查
+参考姿态，遇到可能自碰撞的轨迹会减小关节振幅。`reference_amplitude` 字段报告实际比例。
+回放中的关节增量也经过自碰撞检查，必要时缩短当前步，累计次数见 `collision_limited_frames`。
+`--motion-file` 和 `--motion-index` 可以回放自带 NPZ 的指定轨迹。
+
+```bash
+postman-luna-teleop sim --bridge "$GENTO_BIN/gento_sdk_dds_ui_bridge" \
+  --mimic-policy outputs/luna_supermimic/actor.npz --motion reach_while_moving
+
+MUJOCO_GL=egl python scripts/luna_mujoco_actions.py --sdk-build "$GENTO_BIN" \
+  --mimic-policy outputs/luna_supermimic/actor.npz --output outputs/luna_supermimic_preview.mp4
+```
 
 ## 本地原生 DDS 验证
 
@@ -131,6 +247,149 @@ ssh -N -L 127.0.0.1:8768:127.0.0.1:8768 gento-thor
 和实测关节保持。浏览器输入超过 240 ms 会失效，须释放再按住。FX 故障、反馈中断或命令拒绝
 会退出运动并尝试通过 SDK 停止已准备的分组。底盘失去速度刷新时由 Gateway 的 watchdog
 兜底。凸包检查覆盖短步自碰撞预测，使用无夹爪机身模型。
+
+## PICO USB 遥操
+
+头显内的 PICO 浏览器使用 WebXR 获取双手柄位姿。USB ADB 将头显的 `localhost:8786`
+转发到控制电脑的同一端口。PICO 服务绑定电脑本机回环地址。
+
+仿真时先启动上面的 `luna_sim` 节点，再用同一 DDS 域和 Cyclone 配置运行遥操。`--policy`
+可指定 PPO 末端精度选模权重，省略时使用包内 PPO。
+
+```bash
+postman-luna-teleop sim --pico --port 8786 --bridge "$GENTO_BIN/gento_sdk_dds_ui_bridge" \
+  --policy outputs/luna_precision_ppo_30k_2048/best_actor.npz
+postman-luna-pico-usb --port 8786
+```
+
+在头显内开启 USB 调试并确认电脑授权。`adb devices -l` 应列出状态为 `device` 的头显。
+若 ADB 不在 PATH，用 `--adb` 提供 Android platform-tools 的 `adb` 路径。转发成功后，
+启动器会在头显打开 `http://localhost:8786/`。也可加 `--no-open` 后在 PICO 浏览器手动打开。
+
+进入 VR 后，面向机器人、松开双握把并让摇杆归中。同时按住两手柄的握把捕获相对零点。
+手柄位置和旋转分别驱动对应末端，坐标系为前、左、上。勾选底盘后，左摇杆平移，右摇杆
+转向。头部跟随单独勾选。松开任一握把、手柄失去追踪、页面失焦或输入超时会停止，
+重新启用前须先松开双握把。头显显示抓握状态、DDS 状态和跟踪误差。
+
+真机采用同一 `--pico` 入口，现场按前述校准和安全流程启动 `live`，两手轨迹仍通过
+Gento DDS 的限位、自碰撞和命令回执检查。
+
+## Meta Quest USB 遥操
+
+Quest 复用 WebXR 坐标映射和双握把停止机制。在手机 Meta Horizon App 的设备设置打开开发者
+模式，用 USB 数据线接电脑，在头显中确认调试授权。`adb devices -l` 应显示头显状态为 `device`。
+启动器会识别 USB Quest，并将头显浏览器里的 `http://localhost:8786/` 转发到电脑。
+[Meta USB 调试说明](https://developers.meta.com/vr/documentation/native/android/mobile-device-setup/)
+
+```bash
+postman-luna-teleop sim --quest --bridge "$GENTO_BIN/gento_sdk_dds_ui_bridge" \
+  --policy outputs/luna_precision_ppo_30k_2048/best_actor.npz
+postman-luna-quest-usb --port 8786 --stay-awake
+```
+
+`--stay-awake` 设置并回读校验 USB 供电时保持唤醒，同时保留其他供电方式的既有设置。
+Touch 手柄在 Meta Horizon App 的头显设置中配对。左手柄按菜单键和 Y，右手柄按 Meta 键
+和 B，直到指示灯闪烁。[Meta 手柄配对指南](https://www.meta.com/help/quest/967070027432609/)
+
+## 全身 MBRL（防横摇 25 自由度协同 + 3D 连续避障，`postman-luna-tdmpc-v3`）
+
+`src/postman/luna/mbrl_env.py`、`tdmpc.py`、`tdmpc_policy.py` 与 `mbrl_eval.py` 面向
+Luna 680 的 25 自由度（3 自由度全向底盘 + 22 自由度上身关节）提供基于物理残差世界模型
+的 **TD-MPC + C1 样条节点插值 MPPI** 全身规划与控制实现，面向三类全身协调任务（20 Hz，
+`DT = 0.05 s`，回合长度 `EPISODE = 280`，即 `14.0 s`）：
+
+1. **`gauntlet`（连续三维 S 弯避障 + 过头顶限高龙门架下蹲）**：连续绕行两根交错地面障碍柱
+   （半径 `OBS_RADIUS = 0.12 m`，柱间距 `>= 0.62 m`），并在穿越下沿高度 `1.50–1.55 m`
+   的头顶限高横梁时驱动矢状面腿-腰缩放连杆与低头动作主动下蹲约 `25 cm`（头顶由站立 `1.6891 m`
+   降至约 `1.44 m`），穿过后平滑起立停靠目标以降低屈膝保持功耗。
+2. **`navigation`（单障碍全身避障导航）**：绕过圆柱障碍物，协调双臂收拢与底盘转向并精准平滑
+   停靠目标 `(x, y, yaw)`。
+3. **`push`（双臂协同推箱）**：绕过侧向障碍物并双臂接触推动 `3.0 kg` 阻尼平动箱体
+   （`0.28 × 0.44 × 0.44 m`，中心高度 `BOX_Z = 0.90 m`）至目标位置，同时抑制底盘抖动、
+   质心/ZMP 偏移与峰值功耗。
+
+### 防抖抗横摇、耦合全身 WBC、3D 世界模型与平滑规划架构
+
+- **临界阻尼伺服与二阶加加速度限制防抖**：`mbrl_model` 对 22 个上身关节配置临界阻尼位置伺服
+  （`Leg_J1..J3` `kp=1100, kv=110`、`Leg_J4..J6` `800/80`、双臂与头部 `160/16`，底盘速度增益
+  `450/140`），不改动 `model.py` 全局默认值。`wbc_decode` 锁定腰部侧倾自由度
+  （`WAIST_FREEDOM_VEC = (0, 0, 0, 0, 0, 0.02)`），对底盘与下蹲指令均采用二阶临界阻尼
+  加加速度限制滤波器（`OMEGA_BASE = 6.5`、`BASE_JERK = [2.20, 2.00, 3.20]`、`BASE_ACCEL = [0.42, 0.38, 0.65]`、
+  `OMEGA_CROUCH = 6.5`、`MAX_CROUCH = 0.68`），并加入双手内收防自撞保护（`sep_y >= 0.16 m`、
+  `x >= 0.22 m`）与分肌群 IK 速率缩放，将全任务峰值横摇从 `17.17°` 压低至 `1.015°`。
+- **接口、3D 下蹲运动学与耦合 25 自由度 WBC**：77 维本体系观测（`OBS_DIM = 77`，在原 68 维
+  基础上增加第二障碍柱、头顶横梁相对位置/偏航/限高参考与当前头顶下压量 `head_drop_norm`、
+  `is_gauntlet`）与 10 维动作（`ACTION_DIM = 10`，第 10 维 `u_crouch ∈ [0, 1]` 控制 `Leg_J2, J3, J4`
+  矢状面零质心偏移下蹲与 `Head_J2` 低头以及双臂 `Z` 高度补偿）。`14 × 25` 耦合雅可比阻尼最小二乘
+  WBC 在双臂伸展时通过 `assist_gate` 自动引入底盘随动行（`BASE_ASSIST_FREEDOM = (0.24, 0.24, 0.16)`）
+  与 2 行子树质心 XY 平衡行（`COM_WBC_WEIGHT = 2.4`、`COM_WBC_GAIN = 2.8`）。
+- **稳定性、抗抖动与功耗惩罚**：单步奖励与前瞻代价同时包含 MuJoCo 实测功耗与屈膝保持损耗
+  （`power_watts`）、整机质心水平偏移（`com_shift_m`）、惯性 ZMP 偏移（`zmp_shift_m`）、
+  底盘惯性加速度（`a_inert`）、动作速率（`slew_cost`）、二阶动作加加速度（`jerk_cost`）、
+  侧倾横摇角（`roll_pen`）、3D 柱+头顶安全栅栏与就位静止奖励（`settle_idle`）。
+- **物理残差世界模型 (`PhysicsResidualWorldModel`)**：结合解析 SE(2) 平流（覆盖 `obs2_rel`
+  与 `oh_rel_xy / oh_rot`）、双臂耦合辅助先验、下蹲先验及关节积分，叠加双残差集成网络
+  （`RESIDUAL_DIM = 61`）预测接触与动力学残差，并由 `reward_head` 修正单步奖励。
+- **价值学习、先验与 C1 样条 MPPI 规划**：采用双 Q 价值网络 (`TwinQCritic`)、带安全栅栏与
+  不确定性约束想象蒸馏的策略先验 (`PolicyPrior`) 与 C1 Catmull-Rom 样条节点插值 `MppiPlanner`
+  （`horizon = 30`、`knots = 6`、`iterations = 3`、`temperature = 0.15`、`safety_weight = 0.55`，
+  结合 `prev_action` 与 `prev2_action` 约束加加速度）。部署时可通过无 PyTorch 依赖的
+  [`TdMpcPolicy`](../src/postman/luna/tdmpc_policy.py) 在 CPU 上执行推理与耦合 25 自由度 `targets(...)` 映射。
+
+### 训练与评估命令
+
+在安装 `.[luna-mbrl]`（或具备 PyTorch + `mujoco_warp` CUDA 的环境）后执行：
+
+```bash
+# 训练 TD-MPC 世界模型、Critic 与 Prior（800 轮 / 约 343 万步，checkpoints 输出到 outputs/luna_mbrl_tdmpc）
+PYTHONPATH=src python -m postman.luna.tdmpc \
+  --run outputs/luna_mbrl_tdmpc --num-envs 512 --collect-steps 8 --iterations 800
+
+# 训练同预算 PPO 基线并执行 4 种控制器 + 样本效率 + 伺服偏移/延迟压力对比
+PYTHONPATH=src python -m postman.luna.mbrl_eval \
+  --tdmpc-run outputs/luna_mbrl_tdmpc --ppo-run outputs/luna_mbrl_ppo \
+  --num-envs 512 --rollout-steps 8 --iterations 800
+```
+
+安装控制台入口后也可直接使用 `postman-luna-mbrl` 与 `postman-luna-mbrl-eval`。展示视频可通过
+`MUJOCO_GL=egl PYTHONPATH=src python scripts/luna_mbrl_video.py` 渲染至 `outputs/luna_mbrl_tdmpc/luna_mbrl_showcase.mp4`。
+
+### RTX 4090 实测对比（256 独立测试回合：128 连续 `gauntlet` + 64 导航 + 64 推箱，`EPISODE = 280`）
+
+数据来源：`outputs/luna_mbrl_tdmpc/evaluation.json`（`seed = 680`，约 343 万 / 328 万步同预算，
+启用临界阻尼防横摇伺服、二阶加加速度平滑滤波、耦合 25 自由度 WBC 与 3D 连续 S 弯过限高任务）。
+
+**1. 测试集主对比（`main_test`）**
+
+| 控制器 | 总成功率 | `gauntlet` | 导航 / 推箱 | 碰撞率 | 终点误差均值 / 中位 (m) | 平均功耗 (W) | 平均 / 最大 CoM (mm) | 最大 ZMP (mm) | 峰值横摇 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `reactive_wbc` | 32.03% | 0.00% | 100.0% / 28.13% | 50.78% | 0.7736 / 0.9336 | 365.71 | 19.73 / 40.38 | 51.65 | 8.89° |
+| `ppo_wbc` (best) | 1.95% | 0.00% | 0.00% / 7.81% | 54.69% | 1.5379 / 1.9192 | 61.12 | 7.53 / 18.92 | 36.85 | 28.63° |
+| `tdmpc_prior` | 42.19% | 0.00% | 68.75% / 100.0% | 10.94% | 0.8912 / 0.9158 | 15.18 | 5.99 / 12.75 | 31.21 | 13.20° |
+| `tdmpc_mppi` | **95.70%** | **91.41%** | **100.0%** / **100.0%** | **0.00%** | **0.0353** / **0.0085** | **9.26** | 8.51 / **13.35** | **20.73** | **1.015°** |
+
+> `tdmpc_mppi` 在 256 个独立测试回合上取得 **`0.00%` 零碰撞** 与 **`95.70%` 总成功率**（连续 3D `gauntlet`
+> `91.41%`，最大下蹲深度 `249.24 mm`，峰值横摇仅 `0.802°`；单障导航 `100.0%`，平均功耗 `4.45 W`；
+> 3.0 kg 推箱 `100.0%`，平均功耗 `3.07 W`、平均 CoM 偏移 `3.37 mm`）。
+> 纯 NumPy CPU 推理测得 `act_prior` 为 **`0.023 ms`**、默认 MPPI (`30×128×3`) 为 **`158.40 ms`**
+> （PyTorch GPU 256 候选评测约 `504.63 ms`）。
+
+**2. 样本效率里程碑（`sample_efficiency`）**
+
+| 环境步数 | `tdmpc_mppi` 总成功 (碰撞) | `gauntlet` | 导航 / 推箱 | `tdmpc_mppi` 平均功耗 / 横摇 | `ppo_wbc` 总成功 (碰撞) | `tdmpc_prior` 总成功 (碰撞) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `512k` | 44.14% (0.78%) | 7.81% | 87.50% / 73.44% | 8.29 W / 1.383° | 1.95% (54.69%) | 1.56% (62.89%) |
+| `1536k` | 51.95% (0.00%) | 4.69% | 100.0% / 98.44% | **4.57 W** / 1.082° | 0.00% (72.27%) | 0.39% (8.20%) |
+| `3072k` | **91.80%** (**0.00%**) | **83.59%** | **100.0%** / **100.0%** | 9.10 W / **1.022°** | 0.00% (65.63%) | 42.19% (10.94%) |
+
+**3. 伺服增益偏移 + 50 ms 动作延迟压力测试（`servo_shift_stress_test`）**
+
+| 控制器 | 总成功率 | `gauntlet` | 导航 / 推箱 | 碰撞率 | 平均回报 | 平均功耗 (W) | 最大 CoM / ZMP (mm) | 峰值横摇 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `reactive_wbc` | 28.91% | 0.00% | 95.31% / 20.31% | 52.34% | -2690.88 | 376.52 | 40.52 / 52.17 | 8.76° |
+| `ppo_wbc` | 1.95% | 0.00% | 0.00% / 7.81% | 57.42% | -1582.48 | 64.86 | 19.25 / 36.39 | 28.74° |
+| `tdmpc_prior` | 35.94% | 0.00% | 65.63% / 78.13% | 13.67% | -191.30 | 8.33 | 11.52 / 30.01 | 11.03° |
+| `tdmpc_mppi` | **91.80%** | **83.59%** | **100.0%** / **100.0%** | **0.00%** | **815.83** | **8.93** | **13.56** / **20.95** | **1.048°** |
 
 ---
 

@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Luna 680 Language &amp; Tri-Anchor Control Console</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 20px; }
+  .grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: 18px; max-width: 1320px; margin: 0 auto; }
+  .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 16px; }
+  h1 { margin: 0 0 12px; font-size: 20px; color: #38bdf8; }
+  h2 { margin: 0 0 10px; font-size: 15px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em; }
+  textarea, input { width: 100%; box-sizing: border-box; background: #0f172a; color: #f8fafc; border: 1px solid #475569; border-radius: 8px; padding: 10px; font-size: 14px; }
+  button { background: #0284c7; color: #fff; border: none; border-radius: 8px; padding: 9px 14px; font-size: 13px; cursor: pointer; margin: 4px 4px 0 0; }
+  button:hover { background: #0369a1; }
+  button.warn { background: #dc2626; }
+  button.sec { background: #334155; }
+  .metrics { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-top: 10px; }
+  .m { background: #0f172a; border-radius: 8px; padding: 10px; border: 1px solid #334155; }
+  .m .k { font-size: 11px; color: #94a3b8; }
+  .m .v { font-size: 18px; font-weight: 700; color: #38bdf8; margin-top: 2px; }
+  .ok { color: #4ade80 !important; }
+  .cam { width: 100%; border-radius: 8px; background: #020617; min-height: 280px; object-fit: contain; }
+  pre { background: #0f172a; padding: 10px; border-radius: 8px; overflow: auto; max-height: 230px; font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="grid">
+  <div class="card">
+    <h1>Gento Luna V3 680 — 自研小语言模型 (LunaLangSLM) 单机器人控制台</h1>
+    <img id="cam" class="cam" src="/api/frame.jpg?view=front34" alt="Live MuJoCo Camera" onerror="this.style.opacity=0.25" />
+    <div style="margin-top: 8px; display:flex; flex-wrap:wrap; align-items:center; gap:6px;">
+      <button class="sec" onclick="setView('front34')">视角：正面 3/4</button>
+      <button class="sec" onclick="setView('front')">视角：正前方</button>
+      <button class="sec" onclick="setView('side')">视角：正侧面</button>
+      <button class="sec" onclick="setView('top34')">视角：高角度</button>
+      <span id="slmBadge" style="margin-left:auto; font-size:12px; color:#4ade80;">模型加载中...</span>
+    </div>
+    <div style="margin-top: 12px;">
+      <h2>任意中英文自然语言指令（本地 8M 神经网络实时生成连续轨迹，无需外部大模型）</h2>
+      <textarea id="langInput" rows="2" placeholder="随便用口语说动作，例如：帮我把左手边的东西拿起来放到右边，然后擦擦桌子再鞠躬"></textarea>
+      <div style="margin-top: 6px; display:flex; flex-wrap:wrap; align-items:center; gap:6px;">
+        <button onclick="sendLang()">执行语言指令</button>
+        <button class="warn" onclick="postApi('/api/stop', {})">平滑停止</button>
+        <button class="sec" onclick="postApi('/api/reset', {})">复位回零</button>
+        <select id="backendSel" style="margin-left:auto; background:#0f172a; color:#f8fafc; border:1px solid #475569; border-radius:8px; padding:7px 10px; font-size:12px;">
+          <option value="slm" selected>小语言模型 LunaLangSLM (本地神经网络)</option>
+          <option value="rules">离线规则编译器 (对比)</option>
+        </select>
+      </div>
+      <div style="margin-top: 10px;">
+        <button class="sec" onclick="quick('假装面前有张桌子，用双手来回擦干净')">擦桌子</button>
+        <button class="sec" onclick="quick('把左边的箱子拿起来搬到右边放下')">左拿右放</button>
+        <button class="sec" onclick="quick('像指挥家一样优雅地指挥交响乐')">指挥交响乐</button>
+        <button class="sec" onclick="quick('弯腰把地上的东西捡起来再站直')">弯腰捡东西</button>
+        <button class="sec" onclick="quick('拍手鼓掌欢迎一下')">鼓掌欢迎</button>
+        <button class="sec" onclick="quick('双手举高伸个懒腰放松一下')">伸懒腰</button>
+        <button class="sec" onclick="quick('礼貌鞠躬然后立正敬礼')">鞠躬+敬礼</button>
+        <button class="sec" onclick="quick('双手紧紧交叉抱在胸前')">交叉双臂(零自碰撞)</button>
+        <button class="sec" onclick="quick('先缓慢蹲下18厘米并向前走0.4米，然后站直挥挥右手')">蹲下前进+挥手</button>
+        <button class="sec" onclick="quick('回到初始姿态')">回初始姿态</button>
+      </div>
+    </div>
+  </div>
+  <div class="card">
+    <h2>实时安全与顺滑度遥测</h2>
+    <div class="metrics">
+      <div class="m"><div class="k">最小自碰撞净空 (Capsule)</div><div id="scClear" class="v ok">-- mm</div></div>
+      <div class="m"><div class="k">CBF / 硬护盾状态</div><div id="scCbf" class="v ok">SAFE</div></div>
+      <div class="m"><div class="k">动作变化率 (Action Rate)</div><div id="actRate" class="v">--</div></div>
+      <div class="m"><div class="k">关节加加速度 (Joint Jerk)</div><div id="jJerk" class="v">-- rad/s³</div></div>
+      <div class="m"><div class="k">双手触觉力 (L / R)</div><div id="eeForce" class="v">-- N</div></div>
+      <div class="m"><div class="k">当前执行阶段</div><div id="stageLbl" class="v">stand_home</div></div>
+    </div>
+    <h2 style="margin-top: 14px;">REST / JSON 接口响应</h2>
+    <pre id="outLog">等待指令...
+POST /api/command  {"text": "蹲下20厘米然后挥挥右手"}
+POST /api/command  {"json": {"thorax": {"dz": -0.15}, "left_ee": {"delta_thorax": [0.1, 0, 0.1]}}}
+GET  /api/state</pre>
+  </div>
+</div>
+<script>
+let curView = 'front34';
+let frameBusy = false;
+function fetchFrame() {
+  if (frameBusy) return;
+  frameBusy = true;
+  const img = new Image();
+  img.onload = () => {
+    document.getElementById('cam').src = img.src;
+    frameBusy = false;
+  };
+  img.onerror = () => { frameBusy = false; };
+  img.src = '/api/frame.jpg?view=' + curView + '&t=' + Date.now();
+}
+function setView(v) {
+  curView = v;
+  fetchFrame();
+}
+async function postApi(url, body) {
+  document.getElementById('outLog').textContent = '执行中...';
+  const r = await fetch(url, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
+  const j = await r.json();
+  document.getElementById('outLog').textContent = JSON.stringify(j, null, 2);
+  refreshState();
+  fetchFrame();
+}
+function sendLang() {
+  const txt = document.getElementById('langInput').value.trim();
+  const backend = document.getElementById('backendSel').value;
+  if (txt) postApi('/api/command', { text: txt, backend: backend });
+}
+function quick(txt) {
+  document.getElementById('langInput').value = txt;
+  sendLang();
+}
+async function refreshState() {
+  try {
+    const r = await fetch('/api/state');
+    const s = await r.json();
+    const sc = s.safety_clearance || {};
+    const sm = s.trajectory_smoothness || {};
+    const tac = s.tactile_contact_ego || {};
+    document.getElementById('scClear').textContent = (sc.min_self_clearance_mm ?? '--') + ' mm';
+    document.getElementById('scCbf').textContent = sc.self_shield_triggered ? 'SHIELDED' : (sc.self_cbf_active ? 'CBF ACTIVE' : 'SAFE');
+    document.getElementById('actRate').textContent = (sm.action_rate_rms ?? '--');
+    document.getElementById('jJerk').textContent = (sm.joint_jerk_rms_rad_s3 ?? '--') + ' rad/s³';
+    document.getElementById('eeForce').textContent = (tac.left_force_norm_N ?? 0) + ' / ' + (tac.right_force_norm_N ?? 0) + ' N';
+    document.getElementById('stageLbl').textContent = (s.busy ? '▶ ' : '') + (s.active_command || '--');
+    if (s.slm_loaded) {
+      const m = s.slm_params ? (s.slm_params / 1e6).toFixed(2) + 'M' : 'SLM';
+      document.getElementById('slmBadge').textContent = '● 本地小语言模型已就绪 (' + m + ')';
+    } else {
+      document.getElementById('slmBadge').textContent = '○ 规则编译器模式';
+    }
+  } catch (e) {}
+}
+setInterval(fetchFrame, 65);
+setInterval(refreshState, 200);
+refreshState();
+fetchFrame();
+</script>
+</body>
+</html>

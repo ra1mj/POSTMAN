@@ -18,7 +18,15 @@ import pytest
 
 pytest.importorskip("mujoco", minversion="3.8.1")
 
-from postman.luna.control import LunaPolicy, anchor_target, decode, default_policy, tracking
+from postman.luna.control import (
+    PRECISION_WBC,
+    LunaPolicy,
+    Tracking,
+    anchor_target,
+    decode,
+    default_policy,
+    tracking,
+)
 from postman.luna.dds import Feedback, Limits
 from postman.luna.model import (
     ACTION_SIZE,
@@ -65,6 +73,33 @@ def test_axis_contract_and_stationary_target(luna, tmp_path):
     q[-1] = 0.11
     with pytest.raises(ValueError, match="head axis 2 outside"):
         limits.check_position(q)
+
+
+def test_sdk_mjcf_preserves_exact_joint_bounds(luna, tmp_path):
+    import mujoco
+
+    file = tmp_path / "luna.xml"
+    sdk_sim_model(luna, file)
+    sdk = mujoco.MjModel.from_xml_path(str(file))
+    names = [joint for joints in GROUPS.values() for joint in joints]
+    ranges = np.stack([sdk.joint(joint).range for joint in names])
+    np.testing.assert_array_equal(ranges, np.sort(luna.bounds * FX_TO_MODEL[:, None], axis=1))
+
+
+def test_precision_margin_inhibits_outward_targets_without_shifting_a_hold(luna):
+    q = HOME[None].copy()
+    q[0, 0] = luna.bounds[0, 1] - .007
+    c = Tracking(np.zeros((1, 89)), np.zeros((1, 25)), np.zeros((1, 2, 3)),
+                 np.zeros((1, 2, 3)), np.zeros((1, 2)))
+    zero = np.zeros((1, 25))
+    _, hold = decode(c, zero, q, luna.bounds, BASE_RATE, PRECISION_WBC)
+    np.testing.assert_array_equal(hold, q)
+    c.reference[0, 3] = 1.
+    _, braked = decode(c, zero, q, luna.bounds, BASE_RATE, PRECISION_WBC)
+    assert braked[0, 0] < q[0, 0]
+    c.reference[0, 3] = -.8
+    _, inward = decode(c, zero, q, luna.bounds, BASE_RATE, PRECISION_WBC)
+    assert inward[0, 0] < q[0, 0]
 
 
 def test_sdk_feedback_schema_requires_valid_fx_and_fresh_motion():
@@ -215,6 +250,64 @@ def test_operator_policy_native_dds_and_deadman(luna, tmp_path):
         held = operator_status(url, lambda s: "hand_error_m" not in s and
                                np.max(np.abs(s.get("base_measured", [1.]))) < 0.006, 0.20)
         np.testing.assert_allclose(held["fx_position_rad"], stopped["fx_position_rad"], atol=0.008)
+
+
+@pytest.mark.parametrize(("headset_flag", "label"), [("--pico", "PICO"), ("--quest", "Meta Quest")])
+def test_xr_pose_reaches_native_dds_and_releases_the_chassis(luna, tmp_path, headset_flag, label):
+    build = os.environ.get("POSTMAN_GENTO_TEST_BUILD")
+    if not build:
+        pytest.skip("set POSTMAN_GENTO_TEST_BUILD to the Gento DDS and MuJoCo SDK build")
+    sim = Path(build).resolve() / "gento_sdk_dds_sim_node"
+    bridge = sim.with_name("gento_sdk_dds_ui_bridge")
+    scene = tmp_path / "luna.xml"
+    sdk_sim_model(luna, scene)
+    port = free_port()
+    domain = str(171 + os.getpid() % 39)
+    env = isolated_dds(domain)
+    url = f"http://127.0.0.1:{port}"
+    sim_args = [str(sim), "--model", "luna", "--scope", "luna_sim", "--mjcf", str(scene)]
+    app_args = [sys.executable, "-m", "postman.luna.teleop", "sim", headset_flag,
+                "--domain", domain,
+                "--bridge", str(bridge), "--port", str(port), "--urdf", str(luna.urdf)]
+    with running(sim_args, env), running(app_args, env):
+        before = operator_status(url, lambda s: "fx_position_rad" in s, 8)
+        with urlopen(url, timeout=1) as response:
+            html = response.read().decode()
+        assert f"Luna 680 · {label} 遥操" in html
+        token = re.search(r'token: "([^"]+)"', html)[1]
+        sequence = int(re.search(r"sequence: (\d+)", html)[1])
+
+        def send(grips, reach=0., driving=False):
+            nonlocal sequence
+            sequence += 1
+            packet = {"sequence": sequence, "tracked": True, "grips": grips,
+                      "view": [0., 0., 0., 1.], "base": True, "head": False,
+                      "left": {"p": [-.2, 1.2, -.55 - reach], "q": [0., 0., 0., 1.]},
+                      "right": {"p": [.2, 1.2, -.55 - reach], "q": [0., 0., 0., 1.]},
+                      "sticks": [0., -.7 if driving else 0., 0.]}
+            request = Request(url + "/pico/pose", json.dumps(packet).encode(),
+                              {"X-Postman-Session": token, "Origin": url})
+            with urlopen(request, timeout=.6) as response:
+                return json.load(response)
+
+        assert not send([True, True])["active"]
+        assert not send([False, False])["active"]
+        assert send([True, True])["active"]
+        for index in range(49):
+            assert send([True, True], min(index * .004, .067), driving=index > 0)["active"]
+            time.sleep(.04)
+        moved = operator_status(url, lambda s: s.get("base_measured", [0])[0] > .035, .7)
+        displacement = np.asarray(moved["fx_position_rad"]) - before["fx_position_rad"]
+        assert max(abs(displacement[6:20])) > .015
+        assert not send([True, False], .067, driving=True)["active"]
+        operator_status(url, lambda s: "base_measured" in s and
+                        max(abs(float(x)) for x in s["base_measured"]) < .006 and
+                        "hand_error_m" not in s, 2)
+        assert not send([True, True], .067, driving=True)["active"]
+        send([False, False])
+        assert send([True, True])["active"]
+        time.sleep(.30)
+        assert not send([True, True])["active"]
 
 
 def test_live_policy_through_native_hardware_gateway(luna, tmp_path):

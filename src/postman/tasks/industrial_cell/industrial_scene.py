@@ -32,7 +32,7 @@ GANTRY_HALF_Z = 0.11
 CORRIDOR_HALF_Y = 1.15
 BASE_STOP_X = 3.24
 
-TOTE_JOINTS = ("tote_x", "tote_y", "tote_yaw")
+TOTE_FREEJOINT = "tote_free"
 
 
 def _add_texture_2d(spec: mujoco.MjSpec, name: str, path: str) -> None:
@@ -162,6 +162,7 @@ def _add_visual_box(
         "type": mujoco.mjtGeom.mjGEOM_BOX,
         "pos": pos,
         "size": size,
+        "mass": 1e-6,
         "material": material,
         "contype": 0,
         "conaffinity": 0,
@@ -185,6 +186,7 @@ def _add_visual_cyl(
         "type": mujoco.mjtGeom.mjGEOM_CYLINDER,
         "pos": pos,
         "size": size,
+        "mass": 1e-6,
         "material": material,
         "contype": 0,
         "conaffinity": 0,
@@ -588,10 +590,46 @@ def get_workcell_spec() -> mujoco.MjSpec:
         type=mujoco.mjtGeom.mjGEOM_BOX,
         pos=[WORKSTATION_CENTER_X, 0.0, WORKSTATION_TOP_Z - 0.025],
         size=[WORKSTATION_HALF_X, WORKSTATION_HALF_Y + 0.40, 0.025],
+        condim=4,
+        friction=[0.32, 0.008, 0.0005],
+        solref=[0.025, 1.15],
+        solimp=[0.90, 0.96, 0.002, 0.5, 2.0],
         contype=4,
         conaffinity=2,
         group=3,
     )
+    # Low-profile (18 mm) back and side retaining lips (front edge stays flush)
+    for rname, rpos, rsize in (
+        (
+            "ws_rim_back",
+            [WORKSTATION_CENTER_X + WORKSTATION_HALF_X - 0.012, 0.0, WORKSTATION_TOP_Z + 0.009],
+            [0.012, WORKSTATION_HALF_Y, 0.009],
+        ),
+        (
+            "ws_rim_left",
+            [WORKSTATION_CENTER_X, WORKSTATION_HALF_Y - 0.012, WORKSTATION_TOP_Z + 0.009],
+            [WORKSTATION_HALF_X, 0.012, 0.009],
+        ),
+        (
+            "ws_rim_right",
+            [WORKSTATION_CENTER_X, -(WORKSTATION_HALF_Y - 0.012), WORKSTATION_TOP_Z + 0.009],
+            [WORKSTATION_HALF_X, 0.012, 0.009],
+        ),
+    ):
+        body.add_geom(
+            name=rname,
+            type=mujoco.mjtGeom.mjGEOM_BOX,
+            pos=rpos,
+            size=rsize,
+            condim=4,
+            friction=[0.32, 0.008, 0.0005],
+            solref=[0.025, 1.15],
+            solimp=[0.90, 0.96, 0.002, 0.5, 2.0],
+            contype=4,
+            conaffinity=2,
+            group=3,
+        )
+        _add_visual_box(body, f"{rname}_vis", rpos, rsize, "safety_yellow")
     # Recessed pedestal legs + front kickplate bumper collider
     for lx in (3.70, 4.22):
         for ly in (-0.76, 0.76):
@@ -861,7 +899,7 @@ def get_overhead_gantry_entity_cfg() -> EntityCfg:
 
 
 def get_klt_tote_spec() -> mujoco.MjSpec:
-    """Build an articulated 3-DoF 2-compartment open-top VDA-KLT 4115 parts carrier."""
+    """Build a free-body 6-DoF 2-compartment open-top VDA-KLT 4115 parts carrier."""
     tex_paths = ensure_industrial_textures()
     spec = mujoco.MjSpec()
     _add_texture_2d(spec, "klt_tote_blue_tex", str(tex_paths["klt_tote_blue"]))
@@ -901,42 +939,73 @@ def get_klt_tote_spec() -> mujoco.MjSpec:
         roughness=0.22,
     )
 
-    body = spec.worldbody.add_body(name="tote_body", pos=[0.0, 0.0, TOTE_CENTER_Z])
-    body.gravcomp = 1.0
-    for jname, jtype, axis, damping, fl, arm in (
-        ("tote_x", mujoco.mjtJoint.mjJNT_SLIDE, [1, 0, 0], 22.0, 1.10, 0.04),
-        ("tote_y", mujoco.mjtJoint.mjJNT_SLIDE, [0, 1, 0], 22.0, 1.10, 0.04),
-        ("tote_yaw", mujoco.mjtJoint.mjJNT_HINGE, [0, 0, 1], 2.6, 0.12, 0.03),
-    ):
-        jnt = body.add_joint(name=jname, type=jtype, axis=axis, armature=arm)
-        jnt.damping[0] = damping
-        jnt.frictionloss = fl
+    body = spec.worldbody.add_body(name="tote_body", pos=[0.0, 0.0, 0.0])
+    body.add_freejoint(name=TOTE_FREEJOINT)
 
-    # 2-compartment open-top KLT carrier walls + divider (bilateral form closure at y=±0.105)
+    # 2-compartment open-top KLT carrier walls + divider (physical gravity + Coulomb contact)
     tote_cols = (
-        ("tote_col", [0.0, 0.0, -TOTE_HALF_Z + 0.010], [TOTE_HALF_X, TOTE_HALF_Y, 0.010], 0.80),
-        ("tote_col_nx", [-0.095, 0.0, 0.0], [0.010, TOTE_HALF_Y, TOTE_HALF_Z - 0.002], 0.32),
-        ("tote_col_px", [0.095, 0.0, 0.0], [0.010, TOTE_HALF_Y, TOTE_HALF_Z - 0.002], 0.32),
-        ("tote_col_ny", [0.0, -0.196, 0.0], [TOTE_HALF_X, 0.009, TOTE_HALF_Z - 0.002], 0.32),
-        ("tote_col_py", [0.0, 0.196, 0.0], [TOTE_HALF_X, 0.009, TOTE_HALF_Z - 0.002], 0.32),
+        (
+            "tote_col",
+            [0.0, 0.0, -TOTE_HALF_Z + 0.009],
+            [TOTE_HALF_X, TOTE_HALF_Y, 0.009],
+            0.92,
+            [0.32, 0.008, 0.0005],
+            [0.90, 0.96, 0.002, 0.5, 2.0],
+        ),
+        (
+            "tote_col_nx",
+            [-0.095, 0.0, 0.004],
+            [0.010, TOTE_HALF_Y, TOTE_HALF_Z - 0.004],
+            0.30,
+            [0.68, 0.018, 0.0008],
+            [0.90, 0.96, 0.002, 0.5, 2.0],
+        ),
+        (
+            "tote_col_px",
+            [0.095, 0.0, 0.004],
+            [0.010, TOTE_HALF_Y, TOTE_HALF_Z - 0.004],
+            0.30,
+            [0.68, 0.018, 0.0008],
+            [0.90, 0.96, 0.002, 0.5, 2.0],
+        ),
+        (
+            "tote_col_ny",
+            [0.0, -0.196, 0.004],
+            [TOTE_HALF_X, 0.009, TOTE_HALF_Z - 0.004],
+            0.30,
+            [0.68, 0.018, 0.0008],
+            [0.90, 0.96, 0.002, 0.5, 2.0],
+        ),
+        (
+            "tote_col_py",
+            [0.0, 0.196, 0.004],
+            [TOTE_HALF_X, 0.009, TOTE_HALF_Z - 0.004],
+            0.30,
+            [0.68, 0.018, 0.0008],
+            [0.90, 0.96, 0.002, 0.5, 2.0],
+        ),
         (
             "tote_col_mid",
-            [0.0, 0.0, -0.002],
-            [TOTE_HALF_X - 0.010, 0.022, TOTE_HALF_Z - 0.004],
-            0.32,
+            [0.0, 0.0, 0.002],
+            [TOTE_HALF_X - 0.010, 0.020, TOTE_HALF_Z - 0.006],
+            0.30,
+            [0.68, 0.018, 0.0008],
+            [0.90, 0.96, 0.002, 0.5, 2.0],
         ),
     )
-    for cname, cpos, csize, cmass in tote_cols:
+    for cname, cpos, csize, cmass, cfric, csolimp in tote_cols:
         body.add_geom(
             name=cname,
             type=mujoco.mjtGeom.mjGEOM_BOX,
             pos=cpos,
             size=csize,
             mass=cmass,
-            friction=[0.55, 0.005, 0.0001],
-            solref=[0.04, 1.4],
-            contype=1,
-            conaffinity=2,
+            condim=4,
+            friction=cfric,
+            solref=[0.025, 1.15],
+            solimp=csolimp,
+            contype=2,
+            conaffinity=6,
             group=3,
         )
 
@@ -984,11 +1053,7 @@ def get_klt_tote_spec() -> mujoco.MjSpec:
 def get_klt_tote_entity_cfg() -> EntityCfg:
     return EntityCfg(
         spec_fn=get_klt_tote_spec,
-        init_state=EntityCfg.InitialStateCfg(
-            pos=(0.0, 0.0, 0.0),
-            joint_pos={"tote_x": 3.46, "tote_y": 0.0, "tote_yaw": 0.0},
-            joint_vel={".*": 0.0},
-        ),
+        init_state=EntityCfg.InitialStateCfg(pos=(3.46, 0.0, TOTE_CENTER_Z + 0.0005)),
     )
 
 

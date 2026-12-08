@@ -108,7 +108,11 @@ MUJOCO_GL=egl python scripts/luna_industrial_video.py
 ```
 
 The Luna adapter also includes Gento DDS deployment for the six BODY axes, both
-arms, head, and RDK chassis. See [Luna 680 docs, benchmarks, and DDS deployment](docs/luna_680.md).
+arms, head, and RDK chassis, as well as a **35-capsule CBF-QP + hard backtracking
+zero-self-collision shield**, **CAPS/L2C2 smooth trajectory RL**, and a **bilingual
+natural language + REST/Web/Python unified control interface**. See
+[Luna 680 docs, benchmarks, and DDS deployment](docs/luna_680.md) and
+[Zero Self-Collision, Smooth Trajectory & Language Control Architecture](docs/paper_survey_and_architecture.md).
 
 ## Run the CPU reference path
 

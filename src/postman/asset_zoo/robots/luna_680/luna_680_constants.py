@@ -16,10 +16,15 @@ from postman.luna.model import HOME, JOINTS, default_urdf
 LUNA_BASE_JOINTS = ("luna_base_x", "luna_base_y", "luna_base_yaw")
 LUNA_ALL_JOINTS = LUNA_BASE_JOINTS + JOINTS
 
+LUNA_BASE_ANCHOR_BODY = "tracking_base_link"
+LUNA_THORAX_ANCHOR_BODY = "torso_link"
+LUNA_EE_ANCHOR_BODIES = ("left_tool", "right_tool")
+EE_PAD_HALF_EXTENT = (0.034, 0.014, 0.024)
+
 HEAD_COL_OFFSET = (0.0, -0.02, 0.066)
 BASE_RADIUS = 0.23
 HEAD_RADIUS = 0.090
-HAND_RADIUS = 0.055
+HAND_RADIUS = 0.036
 
 _STL_RECORD_DTYPE = np.dtype(
     [("normal", "<f4", 3), ("vertices", "<f4", (3, 3)), ("attribute", "<u2")]
@@ -273,26 +278,74 @@ def get_luna_680_spec(
             conaffinity=1,
             group=3,
         )
-    for hand in ("flange_L", "flange_R"):
+    for hand, tool_name in zip(("flange_L", "flange_R"), LUNA_EE_ANCHOR_BODIES, strict=True):
         hand_body = spec.body(hand)
         hand_body.add_geom(
-            name=f"{hand}_pad",
-            type=mujoco.mjtGeom.mjGEOM_SPHERE,
-            size=[HAND_RADIUS, 0.0, 0.0],
-            pos=[0.0, 0.0, 0.0],
+            name=f"{hand}_ft_collar",
+            type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+            size=[0.032, 0.009, 0.0],
+            pos=[0.0, 0.0, 0.010],
             mass=1e-6,
-            friction=[0.60, 0.01, 0.002],
-            solref=[0.04, 1.4],
-            contype=2,
-            conaffinity=3,
-            material="luna_pad_rubber",
+            contype=0,
+            conaffinity=0,
+            material="luna_teal",
             group=1,
         )
         hand_body.add_geom(
-            name=f"{hand}_collar",
-            type=mujoco.mjtGeom.mjGEOM_SPHERE,
-            size=[HAND_RADIUS * 1.03, 0.0, 0.0],
-            pos=[0.0, 0.0, -0.016],
+            name=f"{hand}_stem",
+            type=mujoco.mjtGeom.mjGEOM_BOX,
+            size=[0.017, 0.013, 0.016],
+            pos=[0.0, 0.0, 0.028],
+            mass=1e-6,
+            contype=0,
+            conaffinity=0,
+            material="luna_carbon",
+            group=1,
+        )
+        tool_body = spec.body(tool_name)
+        for prim_name, gtype, gpos, gsize, gmass in (
+            (
+                f"{tool_name}_pad_core",
+                mujoco.mjtGeom.mjGEOM_BOX,
+                [0.0, 0.0, -0.004],
+                [0.022, 0.014, 0.022],
+                0.04,
+            ),
+            (
+                f"{tool_name}_tip_front",
+                mujoco.mjtGeom.mjGEOM_CAPSULE,
+                [0.020, 0.0, -0.004],
+                [0.014, 0.010, 0.0],
+                0.02,
+            ),
+            (
+                f"{tool_name}_tip_rear",
+                mujoco.mjtGeom.mjGEOM_CAPSULE,
+                [-0.020, 0.0, -0.004],
+                [0.014, 0.010, 0.0],
+                0.02,
+            ),
+        ):
+            tool_body.add_geom(
+                name=prim_name,
+                type=gtype,
+                pos=gpos,
+                size=gsize,
+                mass=gmass,
+                condim=4,
+                friction=[0.85, 0.022, 0.001],
+                solref=[0.025, 1.15],
+                solimp=[0.90, 0.96, 0.002, 0.5, 2.0],
+                contype=2,
+                conaffinity=7,
+                material="luna_pad_rubber",
+                group=1,
+            )
+        tool_body.add_geom(
+            name=f"{tool_name}_cap",
+            type=mujoco.mjtGeom.mjGEOM_BOX,
+            pos=[0.0, 0.0, 0.020],
+            size=[0.024, 0.011, 0.003],
             mass=1e-6,
             contype=0,
             conaffinity=0,
