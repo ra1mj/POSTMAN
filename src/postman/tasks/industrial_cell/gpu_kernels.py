@@ -171,7 +171,7 @@ if _HAS_WARP:
         b_dot = wp.dot(d1, d2)
 
         denom = a * e - b_dot * b_dot
-        s = 0.0
+        s = wp.float32(0.0)
         if a <= eps:
             s = 0.0
         elif e <= eps:
@@ -182,7 +182,7 @@ if _HAS_WARP:
             s = 0.0
 
         t_nom = b_dot * s + f
-        t = 0.0
+        t = wp.float32(0.0)
         if e <= eps or t_nom < 0.0:
             t = 0.0
             if a > eps and e > eps:
@@ -232,9 +232,9 @@ if _HAS_WARP:
             qdot_out[m, j] = wp.clamp(qdot_in[m, j], -rate_limits[j], rate_limits[j])
 
         for _it in range(n_iters):
-            n_viol = 0.0
+            n_viol = wp.float32(0.0)
             for k in range(k_cnt):
-                dot = 0.0
+                dot = wp.float32(0.0)
                 for j in range(22):
                     dot = dot + jac_k[m, k, j] * qdot_out[m, j]
                 v = rhs[m, k] - dot
@@ -247,7 +247,7 @@ if _HAS_WARP:
                 break
             scale = 1.35 / n_viol
             for j in range(22):
-                dq = 0.0
+                dq = wp.float32(0.0)
                 for k in range(k_cnt):
                     w = step_w_buf[m, k]
                     if w > 0.0:
@@ -312,7 +312,15 @@ class WarpKinematicsAccelerator:
     def forward_full(self, q: torch.Tensor) -> dict[str, torch.Tensor]:
         q_c = q.contiguous().float()
         bsz = int(q_c.shape[0])
-        buf = self._get_buffers(bsz)
+        # Allocate fresh output tensors per call (<2 us on CUDA) to prevent any view aliasing
+        buf = {
+            "pos": torch.empty((bsz, self.nbody, 3), device=self.device, dtype=torch.float32),
+            "rot": torch.empty((bsz, self.nbody, 3, 3), device=self.device, dtype=torch.float32),
+            "axes": torch.empty((bsz, 22, 3), device=self.device, dtype=torch.float32),
+            "anchors": torch.empty((bsz, 22, 3), device=self.device, dtype=torch.float32),
+            "sub_mpos": torch.empty((bsz, self.nbody, 3), device=self.device, dtype=torch.float32),
+            "sub_mass": torch.empty((bsz, self.nbody), device=self.device, dtype=torch.float32),
+        }
         wp.launch(
             _luna_fk_kernel,
             dim=bsz,

@@ -117,14 +117,14 @@ class LunaIndustrialWbcAction(ActionTerm):
             [-1.75, 0.72, 2.65, -0.95, 0.55, -0.15, -0.16], device=self.device, dtype=torch.float32
         )
         home_fk = self._kin.forward(self._home_q[None], include_bodies=True)
-        self._home_hands = home_fk["hands_body"][0].detach()
-        self._home_ee_b = home_fk["ee_pos_b"][0].detach()
-        self._home_ee_rots_b = home_fk["ee_rot_b"][0].detach()
-        self._home_thorax_pos = home_fk["thorax_pos_b"][0].detach()
-        self._home_thorax_rot = home_fk["thorax_rot_b"][0].detach()
-        self._home_ee_th = home_fk["ee_pos_th"][0].detach()
-        self._home_ee_rots_th = home_fk["ee_rot_th"][0].detach()
-        self._home_com_xy = home_fk["com_body_xy"][0].detach()
+        self._home_hands = home_fk["hands_body"][0].detach().clone()
+        self._home_ee_b = home_fk["ee_pos_b"][0].detach().clone()
+        self._home_ee_rots_b = home_fk["ee_rot_b"][0].detach().clone()
+        self._home_thorax_pos = home_fk["thorax_pos_b"][0].detach().clone()
+        self._home_thorax_rot = home_fk["thorax_rot_b"][0].detach().clone()
+        self._home_ee_th = home_fk["ee_pos_th"][0].detach().clone()
+        self._home_ee_rots_th = home_fk["ee_rot_th"][0].detach().clone()
+        self._home_com_xy = home_fk["com_body_xy"][0].detach().clone()
         del luna
 
         self._base_rate = torch.tensor(IND_BASE_RATE, device=self.device, dtype=torch.float32)
@@ -388,15 +388,23 @@ class LunaIndustrialWbcAction(ActionTerm):
         com_body_xy = fk["com_body_xy"]
         sub_com_body = fk["sub_com_body"]
 
+        ov_mask = (
+            overhead_reach_mask[:, None]
+            if overhead_reach_mask is not None
+            else torch.zeros((bsz, 1), device=q.device, dtype=q.dtype)
+        )
+
         # 2nd-order critically damped Thorax Anchor filter (dz_th, pitch_th, yaw_th)
+        # Keep w * DT <= 0.50 for discrete-time critical damping (zero ringing) while raising
+        # velocity/accel ceiling in ego/language mode so motions reach full amplitude smoothly.
+        w_th = OMEGA_THORAX + 2.5 * ov_mask
+        th_max_vel = self._thorax_max_vel[None] * (1.0 + 0.90 * ov_mask)
+        th_max_acc = self._thorax_max_acc[None] * (1.0 + 0.80 * ov_mask)
         u_th_cmd = u[:, 3:6].clamp(-1.0, 1.0)
         acc_th = (
-            (OMEGA_THORAX**2) * (u_th_cmd - self._prev_thorax_u)
-            - 2.0 * OMEGA_THORAX * self._prev_thorax_vel
-        ).clamp(-self._thorax_max_acc[None], self._thorax_max_acc[None])
-        vel_th = (self._prev_thorax_vel + DT * acc_th).clamp(
-            -self._thorax_max_vel[None], self._thorax_max_vel[None]
-        )
+            (w_th**2) * (u_th_cmd - self._prev_thorax_u) - 2.0 * w_th * self._prev_thorax_vel
+        ).clamp(-th_max_acc, th_max_acc)
+        vel_th = (self._prev_thorax_vel + DT * acc_th).clamp(-th_max_vel, th_max_vel)
         u_th_raw = self._prev_thorax_u + DT * vel_th
         u_th = u_th_raw.clamp(-1.0, 1.0)
         hit_th = ((u_th_raw <= -1.0) & (vel_th < 0.0)) | ((u_th_raw >= 1.0) & (vel_th > 0.0))
@@ -423,11 +431,14 @@ class LunaIndustrialWbcAction(ActionTerm):
         thorax_rot_des_b = rpy_to_rotmat(torch.stack((zeros_b, pitch_th, yaw_th), dim=-1))
 
         # 2nd-order critically damped C2 filter for Dual-EE Anchor targets in Thorax Frame
+        w_ee = OMEGA_EE + 1.0 * ov_mask
+        ee_max_vel = EE_U_MAX_VEL * (1.0 + 0.65 * ov_mask)
+        ee_max_acc = EE_U_MAX_ACC * (1.0 + 0.50 * ov_mask)
         u_ee_cmd = u[:, 6:14].clamp(-1.0, 1.0)
         acc_ee = (
-            (OMEGA_EE**2) * (u_ee_cmd - self._prev_ee_u) - 2.0 * OMEGA_EE * self._prev_ee_vel
-        ).clamp(-EE_U_MAX_ACC, EE_U_MAX_ACC)
-        vel_ee = (self._prev_ee_vel + DT * acc_ee).clamp(-EE_U_MAX_VEL, EE_U_MAX_VEL)
+            (w_ee**2) * (u_ee_cmd - self._prev_ee_u) - 2.0 * w_ee * self._prev_ee_vel
+        ).clamp(-ee_max_acc, ee_max_acc)
+        vel_ee = (self._prev_ee_vel + DT * acc_ee).clamp(-ee_max_vel, ee_max_vel)
         u_ee_raw = self._prev_ee_u + DT * vel_ee
         u_ee = u_ee_raw.clamp(-1.0, 1.0)
         hit_ee = ((u_ee_raw <= -1.0) & (vel_ee < 0.0)) | ((u_ee_raw >= 1.0) & (vel_ee > 0.0))
@@ -435,11 +446,6 @@ class LunaIndustrialWbcAction(ActionTerm):
 
         u_ee_xyz = torch.stack((u_ee[:, 0:3], u_ee[:, 4:7]), dim=1)
         u_ee_yaw = torch.stack((u_ee[:, 3], u_ee[:, 7]), dim=1)
-        ov_mask = (
-            overhead_reach_mask[:, None]
-            if overhead_reach_mask is not None
-            else torch.zeros((bsz, 1), device=q.device, dtype=q.dtype)
-        )
         ee_pos_des_th = self._home_ee_th[None] + u_ee_xyz * self._ee_offset[None, None]
         # Unlock full overhead arm lift (up to +0.96m above HOME, ~1.95m tall) in ego/language mode
         # while keeping industrial tote docking (m_task=1) 100% bit-for-bit unchanged.
@@ -675,13 +681,16 @@ class LunaIndustrialWbcAction(ActionTerm):
         )
         rates[:, -2:] = 5.0 * (q_ref_head - q[:, -2:])
 
-        # Allow brisker arm angular speed during free-motion overhead lifts (m_task == 0)
+        # Allow responsive tracking speeds in ego/language mode (m_task == 0) while keeping
+        # smooth C2 acceleration limits (industrial docking m_task == 1 is unchanged).
         eff_rate = self._joint_rate[None].expand(bsz, -1).clone()
         ov_peak = ov_mask * overhead_frac.amax(dim=-1, keepdim=True)
-        arm_boost = 1.0 + 0.85 * ov_peak
+        waist_boost = 1.0 + 0.35 * ov_mask
+        arm_boost = 1.0 + 0.25 * ov_mask + 0.55 * ov_peak
+        eff_rate[:, :6] = eff_rate[:, :6] * waist_boost
         eff_rate[:, 6:20] = eff_rate[:, 6:20] * arm_boost
-        eff_accel = eff_rate * JOINT_ACCEL_MULT
-        eff_lead_t = IND_LEAD_TIME * (1.0 + 0.65 * ov_peak)
+        eff_accel = self._joint_accel[None] * (1.0 + 0.30 * ov_peak)
+        eff_lead_t = IND_LEAD_TIME * (1.0 + 0.35 * ov_peak)
 
         ratio = rates / eff_rate
         waist_s = ratio[:, :6].abs().amax(dim=1, keepdim=True).clamp(min=1.0)
